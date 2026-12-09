@@ -1,9 +1,26 @@
 {
- "updated": "2026-11-10T14:13:10Z",
+ "updated": "2026-12-09T14:09:44Z",
  "mods": [
   {
    "id": "gacha",
    "versions": [
+    {
+     "version": "2.5.0",
+     "file": "mods/files/gacha/2.5.0/gacha.py",
+     "size": 67839,
+     "sha256": "c202c7e657185c34f1d0e041f04fc12ca1efed221d5d2bad76eb95ea94b43802",
+     "published": "2026-12-09T14:09:44Z",
+     "permissions": [
+      "dialog",
+      "notify",
+      "panel",
+      "sound",
+      "thread"
+     ],
+     "api": 1,
+     "source_sha256": "c202c7e657185c34f1d0e041f04fc12ca1efed221d5d2bad76eb95ea94b43802",
+     "changes": ""
+    },
     {
      "version": "2.0.0",
      "file": "mods/files/gacha/2.0.0/gacha.py",
@@ -55,8 +72,8 @@
    "name": "作業ガチャ",
    "author": "かるわか",
    "description": "作業30分でガチャチケット1枚。N・R・SR・SSR・UR のアイテムを集めて図鑑を埋めましょう。引くときは専用画面で超派手な演出つき。10連はSR以上確定、50回で SSR 確定の天井つき。",
-   "version": "2.0.0",
-   "updated": "2026-11-10T14:13:10Z"
+   "version": "2.5.0",
+   "updated": "2026-12-09T14:09:44Z"
   },
   {
    "id": "music_indicator",
