@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from discord_rpc import DiscordPresence
 
 APP_NAME = "WorkMonitor"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
 GITHUB_REPO = "kaikomziu/WorkMonitor"  # アップデート確認に使う
 WEBSITE_URL = "https://kaikomziu.github.io/WorkMonitor/"
 TERMS_URL = WEBSITE_URL + "terms.html"
@@ -70,6 +70,8 @@ DEFAULT_CONFIG = {
     # store: MOD ストアから入れた MOD（ID → {"version", "sha256"}）、auto_update: それらを自動で更新するか
     # store_agreed: ストアの注意（自己責任）に同意したか
     "mods": {"enabled": True, "active": {}, "store": {}, "auto_update": False, "store_agreed": False},
+    # メイン画面で ▽ を押して畳んだ見出し（"apps"・"mods"・"mod:<MOD の ID>:<番号>" → True）
+    "collapsed": {},
 }
 
 # よく使うアプリの表示名とカテゴリの初期値

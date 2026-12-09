@@ -559,6 +559,9 @@ class StoreWindow(tk.Toplevel):
     def close(self):
         try:
             self.unbind_all("<MouseWheel>")
+            # メイン画面の MOD の枠のスクロールは残す
+            if hasattr(self.app, "_mod_wheel"):
+                self.app.root.bind_all("<MouseWheel>", self.app._mod_wheel, add="+")
         except tk.TclError:
             pass
         self.grab_release()

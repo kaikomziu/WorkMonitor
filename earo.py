@@ -627,14 +627,22 @@ class Earo:
             return
         for w in frame.winfo_children():
             w.destroy()
+        count = 0
+        fold = getattr(self.app, "fold", None)
         for mod in self.loaded_mods():
-            for title, build in mod.api._panels:
-                ttk.Separator(frame).pack(fill="x", pady=12)
-                if title:
-                    ttk.Label(frame, text=title, foreground=self.app.sub_color).pack(anchor="w")
-                body = ttk.Frame(frame)
-                body.pack(fill="x", pady=(6 if title else 0, 0))
+            for i, (title, build) in enumerate(mod.api._panels):
+                wrap = ttk.Frame(frame)
+                wrap.pack(fill="x", padx=(14, 0), pady=(0 if count == 0 else 10, 0))   # MOD の見出しより一段下げる
+                body = ttk.Frame(wrap)
+                if fold:
+                    # 見出しを押すと畳める（題がなければ MOD の名前を見出しにする）
+                    fold(wrap, f"mod:{mod.id}:{i}", title or mod.name, body)
+                else:
+                    body.pack(fill="x")
                 self._call(mod, build, body)
+                count += 1
+        if hasattr(self.app, "mods_rendered"):
+            self.app.mods_rendered(count)
 
     def _changed(self):
         """Mods タブの表示を更新する（別スレッドからでもよいように、画面のスレッドでまとめて行う）"""

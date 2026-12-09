@@ -1089,6 +1089,7 @@ class SettingsDialog(tk.Toplevel):
         overlay["x"], overlay["y"] = self.app.config["overlay"]["x"], self.app.config["overlay"]["y"]
         cfg["overlay"] = overlay
         cfg["mods"] = copy.deepcopy(self.app.config["mods"])   # MOD のオン・オフはその場で保存済み
+        cfg["collapsed"] = copy.deepcopy(self.app.config.get("collapsed", {}))   # ▽ で畳んだ見出しも同じ
         try:
             set_autostart(cfg["autostart"])
         except OSError as e:
@@ -1133,6 +1134,7 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self.earo = earo.Earo(self)   # MOD は画面ができてから読み込む
         self._build()
+        self.root.bind_all("<MouseWheel>", self._mod_wheel, add="+")
         dark_title_bar(self.root, self.dark)
 
         self.overlay = Overlay(self.root, self._overlay_moved, self.show,
@@ -1239,18 +1241,23 @@ class App:
         self.pb_goal = ttk.Progressbar(self.f_goal, maximum=100)
         self.pb_goal.pack(fill="x", pady=(6, 0))
 
-        # 今日のアプリ別
+        self._folds = {}   # 畳める見出し: キー → (見出しの文字, 中身, 見出しの frame, 表示する名前)
+
+        # 今日のアプリ別（▽ で畳める）
         ttk.Separator(f).pack(fill="x", pady=12)
-        ttk.Label(f, text="今日のアプリ別", foreground=self.sub_color).pack(anchor="w")
-        self.c_cats = tk.Canvas(f, width=340, height=10, highlightthickness=0, bg=self.bg)
-        self.c_cats.pack(fill="x", pady=(6, 0))
+        apps = ttk.Frame(f)
+        apps.pack(fill="x")
+        body = ttk.Frame(apps)
+        self.c_cats = tk.Canvas(body, width=340, height=10, highlightthickness=0, bg=self.bg)
+        self.c_cats.pack(fill="x")
         self._cats_key = None
         # 幅が決まったら描き直す
         self.c_cats.bind("<Configure>", lambda e: setattr(self, "_cats_key", None))
+        self.fold(apps, "apps", "今日のアプリ別", body)
+        self._mods_anchor = apps   # MOD の見出しはこの下に出す
 
-        # MOD が足す枠
-        self.f_mods = ttk.Frame(f)
-        self.f_mods.pack(fill="x")
+        # MOD が足す枠（MOD ごとに ▽ で畳める。高くなりすぎたらこの中だけスクロール）
+        self._build_mod_section(f)
 
         ttk.Separator(f).pack(fill="x", pady=12)
         # 1段目: 記録を見る（この PC / ウェブ）、2段目: 表示と設定
@@ -1267,12 +1274,119 @@ class App:
             .grid(row=1, column=0, sticky="ew", padx=(0, 3))
         ttk.Button(b, text="⚙ 設定", command=self.open_settings).grid(row=1, column=1, sticky="ew", padx=(3, 0))
 
-        self.l_discord = ttk.Label(f, text="", foreground=self.sub_color, font=BODY_FONT)
+        # 連携の状態（押すと設定のそのタブが開く）
+        self.l_discord = ttk.Label(f, text="", foreground=self.sub_color, font=BODY_FONT, cursor="hand2")
         self.l_discord.pack(anchor="w", pady=(12, 0))
+        self.l_discord.bind("<Button-1>", lambda e: self.open_settings(tab=3))
         self.l_cloud = ttk.Label(f, text="", foreground=self.sub_color, font=BODY_FONT, cursor="hand2")
         self.l_cloud.pack(anchor="w", pady=(2, 0))
         self.l_cloud.bind("<Button-1>", lambda e: self.open_settings(tab=4))
         self.earo.render_panels()
+
+    # ---- 畳める見出し（▽ / ▷） ----
+    def is_folded(self, key):
+        return bool(self.config.setdefault("collapsed", {}).get(key))
+
+    def fold(self, parent, key, text, body, right=None):
+        """parent に「▽ 見出し」を置き、押すと body を畳んだり開いたりする。right は見出しの右に置く部品を作る関数"""
+        head = ttk.Frame(parent)
+        head.pack(fill="x")
+        lbl = ttk.Label(head, foreground=self.sub_color, cursor="hand2")
+        lbl.pack(side="left")
+        lbl.bind("<Button-1>", lambda e: self.toggle_fold(key))
+        if right:
+            right(head)
+        self._folds[key] = (lbl, body, head, text)
+        self._apply_fold(key)
+        return head
+
+    def set_fold_text(self, key, text):
+        if key in self._folds:
+            lbl, body, head, _ = self._folds[key]
+            self._folds[key] = (lbl, body, head, text)
+            self._apply_fold(key)
+
+    def _apply_fold(self, key):
+        lbl, body, head, text = self._folds[key]
+        if not lbl.winfo_exists():
+            self._folds.pop(key, None)
+            return
+        closed = self.is_folded(key)
+        lbl.configure(text=f"{'▷' if closed else '▽'}  {text}")
+        if closed:
+            body.pack_forget()
+        elif not body.winfo_manager():
+            body.pack(fill="x", after=head, pady=(6, 0))
+
+    def toggle_fold(self, key, closed=None):
+        collapsed = self.config.setdefault("collapsed", {})
+        closed = not self.is_folded(key) if closed is None else closed
+        if closed:
+            collapsed[key] = True
+        else:
+            collapsed.pop(key, None)
+        core.save_config(self.config)
+        if key in self._folds:
+            self._apply_fold(key)
+
+    def fold_all_mods(self, closed):
+        for key in [k for k in self._folds if k.startswith("mod:")]:
+            self.toggle_fold(key, closed)
+
+    # ---- MOD の枠 ----
+    def _build_mod_section(self, parent):
+        self.f_mod_section = ttk.Frame(parent)
+        self.f_mod_section.pack(fill="x")
+        ttk.Separator(self.f_mod_section).pack(fill="x", pady=12)
+        area = ttk.Frame(self.f_mod_section)
+        self.mod_canvas = tk.Canvas(area, highlightthickness=0, bg=self.bg, height=1, width=1)
+        self.mod_scroll = ttk.Scrollbar(area, orient="vertical", command=self.mod_canvas.yview)
+        self.mod_canvas.configure(yscrollcommand=self.mod_scroll.set)
+        self.mod_canvas.pack(side="left", fill="x", expand=True)
+        self.f_mods = ttk.Frame(self.mod_canvas)
+        win = self.mod_canvas.create_window(0, 0, window=self.f_mods, anchor="nw")
+        self.f_mods.bind("<Configure>", lambda e: self._sync_mod_area())
+        self.mod_canvas.bind("<Configure>", lambda e: self.mod_canvas.itemconfigure(win, width=e.width))
+
+        def links(head):
+            for text, closed in (("すべて畳む", True), ("すべて開く", False)):
+                lk = ttk.Label(head, text=text, foreground="#4f6bed", cursor="hand2", font=BODY_FONT)
+                lk.pack(side="right", padx=(10, 0))
+                lk.bind("<Button-1>", lambda e, c=closed: self.fold_all_mods(c))
+        self.fold(self.f_mod_section, "mods", "MOD", area, right=links)
+        self.f_mod_section.pack_forget()   # MOD の枠ができたら出す（mods_rendered）
+
+    def _sync_mod_area(self):
+        """MOD の枠が高すぎるときは、画面の高さの 4 割までにしてスクロールにする"""
+        h = self.f_mods.winfo_reqheight()
+        limit = int(self.root.winfo_screenheight() * 0.4)
+        self.mod_canvas.configure(height=max(1, min(h, limit)), width=max(1, self.f_mods.winfo_reqwidth()),
+                                  scrollregion=(0, 0, 0, h))
+        if h > limit:
+            if not self.mod_scroll.winfo_manager():
+                self.mod_scroll.pack(side="right", fill="y", padx=(4, 0))
+        elif self.mod_scroll.winfo_manager():
+            self.mod_scroll.pack_forget()
+            self.mod_canvas.yview_moveto(0)
+
+    def _mod_wheel(self, e):
+        """MOD の枠の上でホイールを回したら、その中をスクロールする"""
+        try:
+            if self.mod_scroll.winfo_manager() and str(e.widget).startswith(str(self.mod_canvas)):
+                self.mod_canvas.yview_scroll(int(-e.delta / 120) * 3, "units")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def mods_rendered(self, count):
+        """Earo が MOD の枠を作り直したあとに呼ぶ。枠がなければ MOD の見出しごと隠す"""
+        if not getattr(self, "f_mod_section", None) or not self.f_mod_section.winfo_exists():
+            return
+        self.set_fold_text("mods", f"🧩 MOD（{count}）")
+        if count and not self.f_mod_section.winfo_manager():
+            self.f_mod_section.pack(fill="x", after=self._mods_anchor)
+        elif not count and self.f_mod_section.winfo_manager():
+            self.f_mod_section.pack_forget()
+        self._sync_mod_area()
 
     # ---- 状態の描画 ----
     def _state_view(self):
