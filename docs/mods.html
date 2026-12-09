@@ -110,6 +110,32 @@
   .owned-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
   .owned-head input { max-width: 260px; }
   code { background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; font-size: 13px; }
+
+  /* ★・ダウンロード数・スクリーンショット */
+  .mod .stats { font-size: 13px; color: #c27c0e; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  .mod .stats .linkbtn { color: var(--accent); font-size: 13px; }
+  .mod .shot { width: 100%; max-height: 180px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); cursor: zoom-in; background: var(--bg); }
+  .mod .reqs { font-size: 13px; color: #c27c0e; margin: 0; }
+  .btn.app { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
+
+  /* まとめパック */
+  .packs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 14px; }
+  .pack h3 { margin: 0 0 4px; font-size: 18px; }
+  .pack ul { margin: 10px 0; padding-left: 1.2em; font-size: 14px; }
+  .pack .foot { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+
+  /* レビュー・画像のダイアログ */
+  .dialog { position: fixed; inset: 0; z-index: 60; background: rgba(10, 12, 18, .55); display: grid; place-items: center; padding: 16px; }
+  .dialog .box { width: min(560px, 100%); max-height: calc(100vh - 32px); overflow-y: auto; }
+  .dialog .box.wide { width: min(1000px, 100%); }
+  .dialog .box img { max-width: 100%; border-radius: 8px; }
+  .dialog .close { float: right; }
+  .stars { display: inline-flex; gap: 2px; }
+  .stars button { font: inherit; font-size: 26px; line-height: 1; border: 0; background: none; color: var(--line); cursor: pointer; padding: 0 2px; }
+  .stars button.on { color: #e2a03f; }
+  .review { border-top: 1px solid var(--line); padding: 10px 0; }
+  .review .r-head { color: #c27c0e; font-size: 14px; }
+  .review p { margin: 4px 0 0; font-size: 14px; overflow-wrap: anywhere; white-space: pre-line; }
 </style>
 </head>
 <body>
@@ -132,6 +158,7 @@
     <h1>MOD</h1>
     <nav class="tabs-v" role="tablist" aria-label="MOD のページ">
       <button role="tab" data-tab="find"><span class="ico">🔍</span>MOD を探す<span class="badge" id="badge-find"></span></button>
+      <button role="tab" data-tab="packs"><span class="ico">🎁</span>まとめパック<span class="badge hidden" id="badge-packs"></span></button>
       <button role="tab" data-tab="submit"><span class="ico">⬆️</span>投稿・更新</button>
       <button role="tab" data-tab="mine"><span class="ico">📦</span>あなたの MOD<span class="badge hidden" id="badge-mine"></span></button>
       <button role="tab" data-tab="howto"><span class="ico">📘</span>入れ方・注意</button>
@@ -157,6 +184,8 @@
       <div class="filters">
         <label>並べ替え
           <select id="sort">
+            <option value="popular">人気順（ダウンロード数）</option>
+            <option value="rating">評価が高い順</option>
             <option value="new">新しい順</option>
             <option value="name">名前順</option>
             <option value="small">ファイルが小さい順</option>
@@ -165,6 +194,7 @@
           <select id="ver">
             <option value="">すべて</option>
             <option value="1">WorkMonitor 1.6.0 で使えるもの</option>
+            <option value="2">WorkMonitor 1.7.0 で使えるもの</option>
           </select></label>
         <label class="opt"><input type="checkbox" id="no-net"> インターネットに接続しない</label>
         <label class="opt"><input type="checkbox" id="no-write"> ファイルを書き込まない</label>
@@ -176,6 +206,13 @@
       </div>
       <div class="mods" id="mods"><div class="card empty">読み込んでいます…</div></div>
       <div class="more hidden" id="more-wrap"><button class="btn" id="more" type="button"></button></div>
+    </section>
+
+    <!-- ===== まとめパック ===== -->
+    <section class="panel hidden" id="tab-packs" role="tabpanel">
+      <h2>まとめパック</h2>
+      <p class="intro">目的ごとに選んだ MOD のセットです。WorkMonitor 1.9.0 以降なら「アプリでまとめて入れる」で、MOD ストアからまとめて入れられます（入れる前に確認が出ます）。</p>
+      <div id="packs"><div class="card empty">読み込んでいます…</div></div>
     </section>
 
     <!-- ===== 投稿・更新 ===== -->
@@ -203,6 +240,9 @@
             <label class="field"><span>MOD のファイル（<code>.py</code> か <code>.zip</code>、512KB まで）</span>
               <input type="file" id="sub-file" accept=".py,.zip" required></label>
             <div class="sub small" id="sub-file-info"></div>
+            <label class="field"><span>スクリーンショット（任意・PNG か JPEG を 3 枚まで、1 枚 300KB まで。一覧に公開されます）</span>
+              <input type="file" id="sub-shots" accept="image/png,image/jpeg" multiple></label>
+            <div class="sub small" id="sub-shots-info"></div>
             <label class="field"><span>更新内容（任意・500 文字まで。一覧に公開されます）</span>
               <textarea id="sub-changes" rows="3" maxlength="500" placeholder="例: 休憩の通知を出せるようにしました"></textarea></label>
             <label class="check"><input type="checkbox" id="sub-agree"> <span><a href="terms.html#mods" target="_blank" rel="noopener">利用規約 第8条（MOD）</a>に同意し、この MOD を公開・配布する権利があることを確認しました。MOD は誰でも見られる形で公開されます。</span></label>
@@ -299,6 +339,24 @@
     <span><a href="guide.html">使い方</a> ・ <a href="terms.html">利用規約</a> ・ <a href="privacy.html">プライバシーポリシー</a> ・ <a href="https://github.com/kaikomziu/WorkMonitor">GitHub</a></span>
   </div>
 </footer>
+
+<!-- レビュー -->
+<div class="dialog hidden" id="review-dialog" role="dialog" aria-modal="true" aria-labelledby="rv-title">
+  <div class="card box">
+    <button class="btn close" type="button" id="rv-close">閉じる</button>
+    <h2 id="rv-title" style="margin:0 0 4px;font-size:20px"></h2>
+    <div class="sub small" id="rv-summary"></div>
+    <div id="rv-form-wrap" style="margin-top:14px"></div>
+    <div id="rv-list" style="margin-top:10px"></div>
+  </div>
+</div>
+<!-- スクリーンショットを大きく -->
+<div class="dialog hidden" id="shot-dialog" role="dialog" aria-modal="true">
+  <div class="card box wide">
+    <button class="btn close" type="button" id="shot-close">閉じる</button>
+    <div id="shot-body" style="clear:both;padding-top:8px"></div>
+  </div>
+</div>
 
 <script src="mods.js"></script>
 </body>

@@ -6,6 +6,7 @@
 
 import copy
 import ctypes
+import json
 import os
 import queue
 import re
@@ -28,6 +29,7 @@ import cloud
 import core
 import dnd
 import earo
+import modmanager
 import modstore
 import updater
 from dashboard import build_dashboard
@@ -39,6 +41,9 @@ except ImportError:
     pystray = None
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+PROTOCOL_KEY = r"Software\Classes\workmonitor"   # 導入リンク workmonitor://install/<名前>
+# 2 つ目に起動された WorkMonitor（リンクを開いたとき）が、動いている方へ依頼を渡すファイル
+OPEN_REQUEST_PATH = os.path.join(core.DATA_DIR, "open_request.json")
 DISCORD_PORTAL_URL = "https://discord.com/developers/applications"
 FONT = "Yu Gothic UI"
 EXCLUDED_COLOR = "#e2a03f"
@@ -56,6 +61,16 @@ def launch_command():
         return f'"{sys.executable}" --minimized'
     pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     return f'"{pythonw}" "{os.path.abspath(__file__)}" --minimized'
+
+
+def register_protocol():
+    """workmonitor:// のリンクを開いたら、この WorkMonitor が起動するように登録する（このユーザーだけ）"""
+    exe = launch_command().replace(" --minimized", "")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, PROTOCOL_KEY) as key:
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:WorkMonitor")
+        winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, PROTOCOL_KEY + r"\shell\open\command") as key:
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, f'{exe} --open "%1"')
 
 
 def set_autostart(enabled):
@@ -830,166 +845,51 @@ class SettingsDialog(tk.Toplevel):
     def _tab_mods(self):
         loader = self.app.earo
         f = self._page("Mods", f"{earo.LOADER_NAME}（MOD ローダー）で、Python で書いた MOD を読み込んで機能を足せます。"
-                               ".py ファイル・フォルダ・.zip をこの画面かメイン画面にドラッグ＆ドロップすると追加できます。"
-                               "「MOD ストア」から、公式サイトで公開中の MOD をボタン1つで入れたり更新したりできます。")
-        ttk.Label(f, text=jp("⚠ MOD はこのアプリと同じ権限で動くプログラムです（ファイルの読み書きや通信もできます）。"
-                             "信頼できる人が作ったものだけ入れてください。"),
-                  foreground=EXCLUDED_COLOR, wraplength=self.app.wrap, justify="left").pack(anchor="w", pady=(0, 6))
+                               "入れた MOD のオン・オフ・設定・表示する場所・プロファイルなどは「MOD マネージャー」で、"
+                               "公開中の MOD を入れるのは「MOD ストア」でできます。"
+                               ".py ファイル・フォルダ・.zip をメイン画面にドラッグ＆ドロップしても追加できます。")
+        ttk.Label(f, text=jp("⚠ MOD はこのアプリと同じ権限で動くプログラムです。信頼できる人が作ったものだけ入れてください。"
+                             "通信やファイルの書き込みをする MOD は、初めてオンにするときに確認します。"),
+                  foreground=EXCLUDED_COLOR, wraplength=self.app.wrap, justify="left").pack(anchor="w", pady=(0, 8))
         top = ttk.Frame(f)
         top.pack(fill="x")
         self.v_mods_on = tk.BooleanVar(value=loader.settings.get("enabled", True))
         ttk.Checkbutton(top, text="MOD を読み込む", variable=self.v_mods_on, style="Switch.TCheckbutton",
-                        command=lambda: loader.set_enabled(self.v_mods_on.get()),
+                        command=lambda: (loader.set_enabled(self.v_mods_on.get()), self._mods_summary()),
                         state="disabled" if loader.safe_mode else "normal").pack(side="left")
         ttk.Label(top, text=f"{earo.LOADER_NAME} {earo.LOADER_VERSION}", foreground=self.app.sub_color).pack(side="right")
-        self.v_mod_auto = tk.BooleanVar(value=loader.settings.get("auto_update", False))
-        ttk.Checkbutton(top, text="ストアから入れた MOD を自動で更新する", variable=self.v_mod_auto,
-                        style="Switch.TCheckbutton", command=self._set_mod_auto).pack(side="left", padx=(16, 0))
         if loader.safe_mode:
-            ttk.Label(f, text="セーフモード（--no-mods）で起動しているため、MOD を読み込んでいません。",
+            ttk.Label(f, text="セーフモードで起動しているため、MOD を読み込んでいません。",
                       foreground="#d9534f").pack(anchor="w", pady=(4, 0))
-
-        cols = ("name", "version", "author", "status")
-        tf = ttk.Frame(f)
-        tf.pack(fill="both", expand=True, pady=(8, 0))
-        self.mod_tree = ttk.Treeview(tf, columns=cols, show="headings", height=5, selectmode="browse")
-        for c, text, w in zip(cols, ("MOD", "バージョン", "作者", "状態"), (200, 80, 110, 150)):
-            self.mod_tree.heading(c, text=text)
-            self.mod_tree.column(c, width=w, anchor="w")
-        sb = ttk.Scrollbar(tf, orient="vertical", command=self.mod_tree.yview)
-        self.mod_tree.configure(yscrollcommand=sb.set)
-        self.mod_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        self.mod_tree.bind("<<TreeviewSelect>>", lambda e: self._show_mod())
-
-        ed = ttk.LabelFrame(f, text="選んだ MOD", padding=12)
-        ed.pack(fill="x", pady=(10, 0))
-        self.l_mod = ttk.Label(ed, text="（一覧から選んでください。MOD がなければ下の「作り方」を見てください）",
-                               foreground=self.app.sub_color, wraplength=int(self.app.wrap * 0.95), justify="left")
-        self.l_mod.pack(anchor="w")
-        mb = ttk.Frame(ed)
-        mb.pack(fill="x", pady=(8, 0))
-        self.b_mod_toggle = ttk.Button(mb, text="オンにする", style="Accent.TButton", command=self._toggle_mod)
-        self.b_mod_toggle.pack(side="left")
-        self.b_mod_reload = ttk.Button(mb, text="再読み込み", command=self._reload_mod)
-        self.b_mod_reload.pack(side="left", padx=8)
-        self.b_mod_remove = ttk.Button(mb, text="削除…", command=self._remove_mod)
-        self.b_mod_remove.pack(side="right")
-        self.f_mod_actions = ttk.Frame(ed)
-        self.f_mod_actions.pack(fill="x")
-        self.t_mod_log = tk.Text(ed, height=5, width=60, wrap="char", relief="flat", font=BODY_FONT,
-                                 bg="#2b2b2b" if self.app.dark else "#ffffff",
-                                 fg="#d6d9df" if self.app.dark else "#30343c", padx=6, pady=4)
-        self.t_mod_log.pack(fill="x", pady=(8, 0))
-        self.t_mod_log.configure(state="disabled")
+        self.l_mods = ttk.Label(f, text="", wraplength=self.app.wrap, justify="left")
+        self.l_mods.pack(anchor="w", pady=(10, 0))
 
         b = ttk.Frame(f)
-        b.pack(fill="x", pady=(10, 0))
-        ttk.Button(b, text="🧩 MOD ストア", style="Accent.TButton", command=self._open_store).pack(side="left")
-        ttk.Button(b, text="ファイルから追加…", command=self._pick_mods).pack(side="left", padx=8)
-        ttk.Button(b, text="MOD フォルダを開く", command=self._open_mods_dir).pack(side="left")
+        b.pack(fill="x", pady=(14, 0))
+        ttk.Button(b, text="🧩 MOD マネージャー", style="Accent.TButton", command=self.app.open_manager).pack(side="left")
+        ttk.Button(b, text="MOD ストア", command=self.app.open_store).pack(side="left", padx=8)
+        ttk.Button(b, text="ファイルから追加…", command=self._pick_mods).pack(side="left")
         ttk.Button(b, text="作り方", command=self._open_mod_readme).pack(side="left", padx=8)
-        ttk.Button(b, text="すべて再読み込み", command=loader.reload_all).pack(side="right")
 
-        self._mod_log_key = None
-        loader.on_change = self._refresh_mods
-        self._refresh_mods()
+        what = ("MOD マネージャーでできること:\n"
+                "・検索・絞り込み・タグ・並べ替え、オン・オフ、今日だけオフ、再読み込み、削除\n"
+                "・MOD の設定、この MOD が行うこと（許可）、重さ、ログ\n"
+                "・メイン画面の枠の順番と、出す場所（メイン画面・別の小窓・表示しない）\n"
+                "・プロファイル（オン・オフの組み合わせを保存して切り替え）\n"
+                "・前の版に戻す、通知のおやすみ時間・ミュート、自動更新、書き出しと読み込み")
+        ttk.Label(f, text=what, foreground=self.app.sub_color, justify="left").pack(anchor="w", pady=(16, 0))
+        self._mods_summary()
 
-    def _open_store(self):
-        store = modstore.StoreWindow(self.app, self, decorate=lambda w: dark_title_bar(w, self.app.dark))
-        # ストアで自動更新を切り替えたら、こちらのスイッチにも反映する
-        store.bind("<Destroy>", lambda e: e.widget is store and self.winfo_exists()
-                   and self.v_mod_auto.set(self.app.earo.settings.get("auto_update", False)))
-
-    def _set_mod_auto(self):
-        self.app.earo.settings["auto_update"] = self.v_mod_auto.get()
-        core.save_config(self.app.config)
-        if self.v_mod_auto.get():
-            self.app.update_mods()   # オンにしたらすぐ確かめる
-
-    def _selected_mod(self):
-        sel = self.mod_tree.selection()
-        return self.app.earo.mods.get(sel[0]) if sel else None
-
-    def _refresh_mods(self):
-        if not self.winfo_exists():
-            self.app.earo.on_change = None
+    def _mods_summary(self):
+        if not getattr(self, "l_mods", None) or not self.l_mods.winfo_exists():
             return
-        loader = self.app.earo
-        tree = self.mod_tree
-        current = set(tree.get_children())
-        for mod_id in current - set(loader.mods):
-            tree.delete(mod_id)
-        for i, mod in enumerate(loader.mods.values()):
-            values = (mod.name, mod.info["version"], mod.info["author"], earo.STATUS_TEXT.get(mod.status, mod.status))
-            if tree.exists(mod.id):
-                tree.item(mod.id, values=values)
-                tree.move(mod.id, "", i)
-            else:
-                tree.insert("", i, iid=mod.id, values=values)
-        self._show_mod()
-
-    def _show_mod(self):
-        mod = self._selected_mod()
-        for btn in (self.b_mod_toggle, self.b_mod_reload, self.b_mod_remove):
-            btn.configure(state="normal" if mod else "disabled")
-        for w in self.f_mod_actions.winfo_children():
-            w.destroy()
-        if not mod:
-            self._set_mod_log([])
-            return
-        kind = "フォルダ" if mod.is_pkg else "ファイル"
-        text = mod.info["description"] or "（説明はありません）"
-        text += f"\n{kind}: {os.path.basename(mod.path)}"
-        if mod.status in ("error", "stopped") and mod.error:
-            text += f"\nエラー: {mod.error}"
-        self.l_mod.configure(text=text, foreground="#d9534f" if mod.status in ("error", "stopped") else "")
-        active = self.app.earo.is_active(mod.id)
-        self.b_mod_toggle.configure(text="オフにする" if active else "オンにする",
-                                    style="TButton" if active else "Accent.TButton")
-        if mod.loaded and mod.api._actions:
-            row = ttk.Frame(self.f_mod_actions)
-            row.pack(fill="x", pady=(8, 0))
-            for text_, func in mod.api._actions:
-                ttk.Button(row, text=text_, command=lambda m=mod, fn=func: self.app.earo._call(m, fn)) \
-                    .pack(side="left", padx=(0, 6))
-        self._set_mod_log(mod.logs)
-
-    def _set_mod_log(self, lines):
-        lines = list(lines)
-        key = (self._selected_mod().id if self._selected_mod() else None, len(lines), lines[-1] if lines else "")
-        if key == self._mod_log_key:
-            return
-        self._mod_log_key = key
-        t = self.t_mod_log
-        t.configure(state="normal")
-        t.delete("1.0", "end")
-        t.insert("end", "\n".join(lines[-200:]))
-        t.see("end")
-        t.configure(state="disabled")
-
-    def _toggle_mod(self):
-        mod = self._selected_mod()
-        if mod:
-            self.app.earo.set_active(mod, not self.app.earo.is_active(mod.id))
-
-    def _reload_mod(self):
-        mod = self._selected_mod()
-        if mod:
-            self.app.earo.reload(mod)
-
-    def _remove_mod(self):
-        mod = self._selected_mod()
-        if not mod:
-            return
-        if not messagebox.askyesno("MOD の削除", f"「{mod.name}」を削除しますか？\n"
-                                   f"mods フォルダから {os.path.basename(mod.path)} を消します（MOD が保存したデータは残ります）。",
-                                   icon="warning", parent=self):
-            return
-        try:
-            self.app.earo.remove(mod)
-        except OSError as e:
-            messagebox.showerror("MOD の削除", f"削除できませんでした。\n{e}", parent=self)
+        mods = self.app.earo.mods.values()
+        on = sum(1 for m in mods if m.status == "on")
+        bad = sum(1 for m in mods if m.status in ("error", "stopped", "permission"))
+        text = f"{len(mods)} 個の MOD を入れていて、{on} 個が動作中です。"
+        if bad:
+            text += f"\n⚠ {bad} 個の MOD がエラーか許可待ちです（MOD マネージャーで確認できます）。"
+        self.l_mods.configure(text=text, foreground="#d9534f" if bad else "")
 
     def _pick_mods(self):
         from tkinter import filedialog
@@ -997,10 +897,6 @@ class SettingsDialog(tk.Toplevel):
                                             filetypes=[("MOD（.py / .zip）", "*.py *.zip"), ("すべてのファイル", "*.*")])
         if paths:
             self.install_mods(list(paths))
-
-    def _open_mods_dir(self):
-        os.makedirs(earo.MODS_DIR, exist_ok=True)
-        os.startfile(earo.MODS_DIR)
 
     def _open_mod_readme(self):
         path = os.path.join(earo.MODS_DIR, earo.README_NAME)
@@ -1012,40 +908,9 @@ class SettingsDialog(tk.Toplevel):
             messagebox.showerror("MOD の作り方", f"開けませんでした。\n{e}", parent=self)
 
     def install_mods(self, paths):
-        """ドロップ・ファイル選択された MOD を確認してから追加する"""
-        self.nb.select(MODS_TAB)
-        self.lift()
-        loader = self.app.earo
-        plans, errors = [], []
-        for p in paths:
-            try:
-                plans.append(loader.inspect(p))
-            except earo.InstallError as e:
-                errors.append(f"・{os.path.basename(p.rstrip(chr(92) + '/'))}: {e}")
-        if not plans:
-            messagebox.showerror("MOD の追加", "追加できませんでした。\n\n" + "\n".join(errors), parent=self)
-            return
-        msg = "次の MOD を追加して、オンにしますか？\n\n"
-        msg += "\n".join(f"・{pl.mod_id}" + ("（同じ名前の MOD を上書き）" if pl.exists else "") for pl in plans)
-        msg += "\n\nMOD はこのアプリと同じ権限で動くプログラムです。信頼できる人が作ったものだけ追加してください。"
-        if errors:
-            msg += "\n\n追加できないもの:\n" + "\n".join(errors)
-        if not messagebox.askyesno("MOD の追加", msg, icon="warning", parent=self):
-            return
-        failed, last = [], None
-        for pl in plans:
-            try:
-                last = loader.install(pl)
-            except (OSError, zipfile.BadZipFile, earo.InstallError) as e:
-                failed.append(f"・{pl.mod_id}: {e}")
-        if last and self.mod_tree.exists(last.id):
-            self.mod_tree.selection_set(last.id)
-            self.mod_tree.see(last.id)
-        broken = [loader.mods[pl.mod_id] for pl in plans
-                  if pl.mod_id in loader.mods and loader.mods[pl.mod_id].status == "error"]
-        if failed or broken:
-            text = "\n".join(failed + [f"・{m.name}: 読み込めませんでした（{m.error}）" for m in broken])
-            messagebox.showwarning("MOD の追加", "うまく追加できなかった MOD があります。\n\n" + text, parent=self)
+        """ファイル選択された MOD を確認してから追加する"""
+        modmanager.install_paths(self.app, paths, self)
+        self._mods_summary()
 
     # ---- 保存 / キャンセル ----
     def save(self):
@@ -1108,11 +973,14 @@ class SettingsDialog(tk.Toplevel):
 
 # ===== メイン画面 =====
 class App:
-    def __init__(self, start_minimized=False):
+    def __init__(self, start_minimized=False, open_url=None):
         self.config = core.load_config()
         self.monitor = core.Monitor(self.config)
         self.events = queue.Queue()  # タスクトレイ（別スレッド）からの操作
         self.settings = None
+        self.manager = None           # MOD マネージャー
+        self.store = None             # MOD ストア
+        self.panel_windows = {}       # 別の小窓に出した MOD の枠: キー → Toplevel
         self.tray = None
         self.tray_state = None
         self.tray_notified = False
@@ -1150,8 +1018,16 @@ class App:
 
         self.monitor.discord_filter = self.earo.discord_filter
         self.monitor.start()
+        # MOD: 使う前の許可の確認は、いま前にある画面の上に出す
+        self.earo.ask_permission = lambda mod, missing: modmanager.ask_permission(self._dialog_parent(), mod, missing)
+        fails, loading = earo.Earo.boot_begin()
+        if fails >= 2 and not self.earo.safe_mode:
+            self._boot_guard(loading)
         self.earo.load_all()
+        self.root.after(30000, earo.Earo.boot_ok)   # 30 秒動いたら、起動は成功
         dnd.enable(self.root, self._on_drop)
+        if open_url:
+            self.root.after(1500, lambda: self.handle_open_url(open_url))
         self._start_tray()
         if start_minimized and self.tray:
             self.root.withdraw()
@@ -1287,13 +1163,17 @@ class App:
     def is_folded(self, key):
         return bool(self.config.setdefault("collapsed", {}).get(key))
 
-    def fold(self, parent, key, text, body, right=None):
-        """parent に「▽ 見出し」を置き、押すと body を畳んだり開いたりする。right は見出しの右に置く部品を作る関数"""
+    def fold(self, parent, key, text, body, right=None, menu=None):
+        """parent に「▽ 見出し」を置き、押すと body を畳んだり開いたりする。
+        right は見出しの右に置く部品を作る関数、menu は見出しを右クリックしたときに呼ぶ関数"""
         head = ttk.Frame(parent)
         head.pack(fill="x")
         lbl = ttk.Label(head, foreground=self.sub_color, cursor="hand2")
         lbl.pack(side="left")
         lbl.bind("<Button-1>", lambda e: self.toggle_fold(key))
+        if menu:
+            for w in (head, lbl):
+                w.bind("<Button-3>", menu)
         if right:
             right(head)
         self._folds[key] = (lbl, body, head, text)
@@ -1376,6 +1256,56 @@ class App:
                 self.mod_canvas.yview_scroll(int(-e.delta / 120) * 3, "units")
         except (tk.TclError, AttributeError):
             pass
+
+    def panel_menu(self, e, mod, key):
+        """MOD の枠の見出しを右クリックしたときのメニュー"""
+        m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="開く" if self.is_folded(key) else "畳む", command=lambda: self.toggle_fold(key))
+        m.add_command(label="↑ 上へ", command=lambda: self.earo.move(mod, -1))
+        m.add_command(label="↓ 下へ", command=lambda: self.earo.move(mod, 1))
+        m.add_separator()
+        m.add_command(label="別の小窓で表示", command=lambda: self.earo.set_place(key, "window"))
+        m.add_command(label="表示しない（MOD マネージャーで戻せます）", command=lambda: self.earo.set_place(key, "hidden"))
+        m.add_command(label="💤 今日だけオフ", command=lambda: self.earo.snooze(mod, True))
+        m.add_separator()
+        m.add_command(label=f"MOD マネージャーで「{mod.name[:16]}」を開く", command=lambda: self.open_manager(mod.id))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+    def panel_window(self, key, title, mod):
+        """MOD の枠を出す「別の小窓」→ 中身を入れる frame。閉じるとメイン画面に戻す"""
+        win = self.panel_windows.get(key)
+        if win is None or not win.winfo_exists():
+            win = tk.Toplevel(self.root)
+            win.title(f"{title} - WorkMonitor")
+            win.iconphoto(False, self.icon_photo)
+            geo = self.earo._get("windows", {}).get(key)
+            if geo:
+                win.geometry(geo)
+            win.protocol("WM_DELETE_WINDOW", lambda: self.earo.set_place(key, "main"))
+            win.attributes("-topmost", self.config.get("always_on_top", False))
+            dark_title_bar(win, self.dark)
+            self.panel_windows[key] = win
+        for w in win.winfo_children():
+            w.destroy()
+        body = ttk.Frame(win, padding=12)
+        body.pack(fill="both", expand=True)
+        return body
+
+    def close_panel_windows(self, keep):
+        closed = False
+        for key, win in list(self.panel_windows.items()):
+            if key in keep:
+                continue
+            if win.winfo_exists():
+                self.earo._get("windows", {})[key] = win.geometry()   # 次に出すときも同じ場所に
+                win.destroy()
+                closed = True
+            self.panel_windows.pop(key, None)
+        if closed:
+            core.save_config(self.config)
 
     def mods_rendered(self, count):
         """Earo が MOD の枠を作り直したあとに呼ぶ。枠がなければ MOD の見出しごと隠す"""
@@ -1474,6 +1404,7 @@ class App:
     # ---- 定期更新 ----
     def tick(self):
         dnd.poll()
+        self._check_open_requests()
         while not self.events.empty():
             ev = self.events.get()
             if callable(ev):   # 別スレッドの処理が終わったあとの続き
@@ -1494,7 +1425,7 @@ class App:
             elif ev == "settings":
                 self.open_settings()
             elif ev == "mods":
-                self.open_settings(tab=MODS_TAB)
+                self.open_manager()
             elif ev == "quit":
                 self.quit()
                 return
@@ -1523,7 +1454,7 @@ class App:
             self.today = date.today()
             self.streak_base = core.goal_streak_before(self.config, self.today)
             self._check_weekly()
-            self.earo.emit("day_change", self.today.isoformat())
+            self.earo.new_day(self.today.isoformat())   # 昨日だけオフにした MOD を戻してから day_change
 
         goal_min = self.config.get("daily_goal_min", 0)
         if goal_min <= 0:
@@ -1716,9 +1647,87 @@ class App:
         self.settings = SettingsDialog(self, tab)
 
     def _on_drop(self, paths):
-        """メイン画面にファイルがドロップされたら、Mods タブを開いて追加する"""
-        self.open_settings(tab=MODS_TAB)
-        self.settings.install_mods(paths)
+        """メイン画面にファイルがドロップされたら、MOD マネージャーを開いて追加する"""
+        self.open_manager()
+        done = modmanager.install_paths(self, paths, self.manager)
+        if done and self.manager:
+            self.manager.select(done[-1].id)
+
+    # ---- MOD マネージャー・ストア ----
+    def _dialog_parent(self):
+        """確認ダイアログを出す画面（いちばん前にあるもの）"""
+        for w in (self.store, self.manager, self.settings):
+            if w is not None and w.winfo_exists():
+                return w
+        return self.root
+
+    def open_manager(self, select=None):
+        self.show()
+        if self.manager is None or not self.manager.winfo_exists():
+            self.manager = modmanager.ManagerWindow(self, decorate=lambda w: dark_title_bar(w, self.dark))
+        self.manager.lift()
+        self.manager.focus_force()
+        if select:
+            self.manager.select(select)
+
+    def open_store(self, select=None, pack=None):
+        """MOD ストアを開く。select / pack を渡すと、その MOD・パックを選んだ状態で開く（導入リンク）"""
+        self.show()
+        if self.store is not None and self.store.winfo_exists():
+            self.store.lift()
+            self.store.focus_force()
+            if select or pack:
+                self.store.focus_on(select, pack)
+            return
+        parent = self._dialog_parent()
+        self.store = modstore.StoreWindow(self, parent, decorate=lambda w: dark_title_bar(w, self.dark),
+                                          select=select, pack=pack)
+
+    # ---- 導入リンク（workmonitor://install/<名前>・workmonitor://pack/<名前>） ----
+    def handle_open_url(self, url):
+        m = re.fullmatch(r"workmonitor://(install|pack)/([a-z0-9][a-z0-9_-]{1,39})/?", str(url).strip().lower())
+        if not m:
+            self._notify("開けないリンクでした。", "MOD ストア")
+            return
+        # 入れる前に必ず MOD ストアで確認してもらう（リンクを開いただけでは入らない）
+        if m.group(1) == "install":
+            self.open_store(select=m.group(2))
+        else:
+            self.open_store(pack=m.group(2))
+
+    def _check_open_requests(self):
+        """2 つ目に起動された WorkMonitor（リンクを開いたとき）から渡された依頼を受け取る"""
+        try:
+            with open(OPEN_REQUEST_PATH, encoding="utf-8") as f:
+                req = json.load(f)
+            os.remove(OPEN_REQUEST_PATH)
+        except (OSError, ValueError):
+            return
+        if time.time() - float(req.get("time", 0)) < 120:
+            self.handle_open_url(req.get("url", ""))
+
+    def _boot_guard(self, loading):
+        """続けて起動に失敗していたら、MOD を止めて起動するか聞く"""
+        mod_name = loading
+        if loading:
+            info = earo.read_info(loading, os.path.join(earo.MODS_DIR, loading, "__init__.py")) \
+                if os.path.isdir(os.path.join(earo.MODS_DIR, loading)) \
+                else earo.read_info(loading, os.path.join(earo.MODS_DIR, loading + ".py"))
+            mod_name = info.get("name") or loading
+            answer = messagebox.askyesnocancel(
+                "WorkMonitor",
+                f"前回までの起動が、MOD「{mod_name}」を読み込んでいる途中で止まったようです。\n\n"
+                f"はい: MOD「{mod_name}」をオフにして起動する\n"
+                "いいえ: MOD を 1 つも読み込まずに起動する（セーフモード）\n"
+                "キャンセル: そのまま起動する")
+            if answer is True:
+                self.earo.settings.setdefault("active", {})[loading] = False
+                core.save_config(self.config)
+            elif answer is False:
+                self.earo.safe_mode = True
+        elif messagebox.askyesno("WorkMonitor", "前回までの起動がうまくいかなかったようです。\n"
+                                 "MOD を 1 つも読み込まずに起動しますか？（セーフモード。MOD は消えません）"):
+            self.earo.safe_mode = True
 
     def after_data_deleted(self):
         """PC の記録を消したあと、画面の集計と連続達成日数を作り直す"""
@@ -1737,6 +1746,7 @@ class App:
         self._apply_window_options()
 
     def quit(self):
+        earo.Earo.boot_ok()   # 自分で終了したときは、起動の失敗に数えない
         self.earo.shutdown()
         self.monitor.stop()
         if self.tray:
@@ -1753,11 +1763,30 @@ def main():
     except (AttributeError, OSError):
         pass
 
+    # 導入リンク（workmonitor://...）から起動されたとき
+    open_url = None
+    if "--open" in sys.argv:
+        i = sys.argv.index("--open")
+        open_url = sys.argv[i + 1] if i + 1 < len(sys.argv) else None
+
     mutex = acquire_single_instance()
     if mutex is None:
+        if open_url:
+            # すでに動いている WorkMonitor に依頼を渡して終わる
+            try:
+                os.makedirs(core.DATA_DIR, exist_ok=True)
+                with open(OPEN_REQUEST_PATH, "w", encoding="utf-8") as f:
+                    json.dump({"url": open_url, "time": time.time()}, f)
+            except OSError:
+                pass
+            return
         messagebox.showinfo("WorkMonitor", "すでに起動しています。タスクトレイのアイコンから開いてください。")
         return
-    App(start_minimized="--minimized" in sys.argv).run()
+    try:
+        register_protocol()
+    except OSError:
+        pass
+    App(start_minimized="--minimized" in sys.argv and not open_url, open_url=open_url).run()
 
 
 if __name__ == "__main__":

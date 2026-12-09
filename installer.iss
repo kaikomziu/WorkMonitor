@@ -50,6 +50,10 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: deskto
 [Registry]
 ; アプリが登録する自動起動を、アンインストール時に消す（インストール時は作らない）
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#MyAppName}"; Flags: uninsdeletevalue dontcreatekey
+; 公式サイトの「アプリで入れる」（workmonitor://install/...）でこのアプリを開く。アンインストールで消す
+Root: HKCU; Subkey: "Software\Classes\workmonitor"; ValueType: string; ValueName: ""; ValueData: "URL:WorkMonitor"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\workmonitor"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\workmonitor\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --open ""%1"""
 
 [Run]
 Filename: "{app}\{#MyAppExe}"; Description: "WorkMonitor を起動する"; Flags: nowait postinstall skipifsilent

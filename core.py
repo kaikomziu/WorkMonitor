@@ -20,13 +20,13 @@ from datetime import datetime, timedelta
 from discord_rpc import DiscordPresence
 
 APP_NAME = "WorkMonitor"
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.9.0"
 GITHUB_REPO = "kaikomziu/WorkMonitor"  # アップデート確認に使う
 WEBSITE_URL = "https://kaikomziu.github.io/WorkMonitor/"
 TERMS_URL = WEBSITE_URL + "terms.html"
 PRIVACY_URL = WEBSITE_URL + "privacy.html"
 # 利用規約・プライバシーポリシーの版（変えると、ログイン時にもう一度同意をお願いする）。docs/common.js と同じ値
-TERMS_VERSION = "2026-10-29"
+TERMS_VERSION = "2026-12-09"
 MODS_URL = WEBSITE_URL + "mods.html"
 
 # 配布する前に、自分で作った Discord アプリの Application ID をここに入れておくと

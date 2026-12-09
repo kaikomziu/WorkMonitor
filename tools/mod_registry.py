@@ -99,8 +99,38 @@ def clean_changes(text):
     return "\n".join(line for line in lines if line)[:500]
 
 
-def publish(index, result, changes=""):
-    """docs/mods/files/<id>/<version>/ に置いて一覧に載せる → 公開した版の情報"""
+MAX_SHOT = 400 * 1024
+SHOT_SIZE = 1280
+
+
+def clean_shot(data):
+    """スクリーンショットを確かめて作り直す → (拡張子, 中身)。画像でなければ ValueError。
+    作り直すことで、撮影情報（位置など）や画像に紛れ込ませたデータを取り除く"""
+    from PIL import Image   # GitHub Actions では pip で入れる
+    if len(data) > MAX_SHOT:
+        raise ValueError(f"画像が大きすぎます（{MAX_SHOT // 1024}KB まで）")
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.verify()
+        img = Image.open(io.BytesIO(data))
+        if img.format not in ("PNG", "JPEG"):
+            raise ValueError
+        img.load()
+    except Exception:
+        raise ValueError("PNG か JPEG の画像にしてください")
+    if img.width * img.height > 40_000_000:
+        raise ValueError("画像の大きさがおかしいです")
+    img.thumbnail((SHOT_SIZE, SHOT_SIZE))
+    out = io.BytesIO()
+    if img.format == "JPEG" or img.mode not in ("RGBA", "LA", "P"):
+        img.convert("RGB").save(out, "JPEG", quality=85, optimize=True)
+        return "jpg", out.getvalue()
+    img.save(out, "PNG", optimize=True)
+    return "png", out.getvalue()
+
+
+def publish(index, result, changes="", shots=()):
+    """docs/mods/files/<id>/<version>/ に置いて一覧に載せる → 公開した版の情報。shots は clean_shot の結果"""
     info = result["info"]
     mod_id, version = result["mod_id"], info["version"]
     name, content = package(result)
@@ -108,6 +138,12 @@ def publish(index, result, changes=""):
     os.makedirs(folder, exist_ok=True)
     with open(os.path.join(folder, name), "wb") as f:
         f.write(content)
+    shot_paths = []
+    for i, (ext, data) in enumerate(shots, 1):
+        os.makedirs(os.path.join(folder, "shots"), exist_ok=True)
+        with open(os.path.join(folder, "shots", f"{i}.{ext}"), "wb") as f:
+            f.write(data)
+        shot_paths.append(f"mods/files/{mod_id}/{version}/shots/{i}.{ext}")
     entry = {
         "version": version,
         "file": f"mods/files/{mod_id}/{version}/{name}",
@@ -118,13 +154,15 @@ def publish(index, result, changes=""):
         "api": info.get("api", 1),
         "source_sha256": result["report"]["sha256"],   # 投稿されたファイルのハッシュ（同じ投稿の二重公開を防ぐ）
         "changes": clean_changes(changes),
+        "requires": info.get("requires", []),
+        "screenshots": shot_paths,
     }
     mod = next((m for m in index["mods"] if m["id"] == mod_id), None)
     if mod is None:
         mod = {"id": mod_id, "versions": []}
         index["mods"].append(mod)
     mod.update({"name": info["name"], "author": info["author"], "description": info["description"],
-                "version": version, "updated": entry["published"]})
+                "version": version, "updated": entry["published"], "tags": info.get("tags", [])})
     mod["versions"] = [entry] + [v for v in mod["versions"] if v["version"] != version][:KEEP_VERSIONS - 1]
     return entry
 
@@ -163,9 +201,26 @@ def cmd_review(out_path):
                 report["findings"].append({"level": "block", "file": "", "line": 0,
                                            "message": f"更新するときは、MOD_INFO の version を公開中の {latest} より大きくしてください"
                                                       f"（今は {version}）。"})
+        if res["ok"]:
+            # 必要な MOD は、公開中のものだけ
+            ids = {m["id"] for m in index["mods"]}
+            missing = [r for r in res["info"].get("requires", []) if r not in ids or r == row["mod_id"]]
+            if missing:
+                res["ok"] = False
+                report["findings"].append({"level": "block", "file": "", "line": 0,
+                                           "message": f"MOD_INFO の requires に、公開されていない MOD があります: {', '.join(missing)}"})
+        shots = []
+        if res["ok"]:
+            for i, b64 in enumerate(row.get("shots") or [], 1):
+                try:
+                    shots.append(clean_shot(base64.b64decode(b64)))
+                except (ValueError, base64.binascii.Error) as e:
+                    res["ok"] = False
+                    report["findings"].append({"level": "block", "file": f"スクリーンショット {i}", "line": 0,
+                                               "message": str(e) or "画像を読めませんでした"})
         report["ok"] = res["ok"]
         if res["ok"]:
-            entry = publish(index, res, row.get("changes", ""))
+            entry = publish(index, res, row.get("changes", ""), shots)
             report["published"] = entry["file"]
         results.append({"id": row["id"], "status": "approved" if res["ok"] else "rejected",
                         "version": version, "report": report})

@@ -1,0 +1,56 @@
+{
+ "packs": [
+  {
+   "id": "study",
+   "name": "勉強・集中セット",
+   "description": "作業中だけ進むポモドーロ、集中セッション、休憩のお知らせ、目標の進み具合、ToDo、今日のめあてで、集中して進めるためのセット。",
+   "mods": [
+    "pomodoro_plus",
+    "focus_session",
+    "break_reminder",
+    "goal_progress",
+    "todo_panel",
+    "daily_intention"
+   ]
+  },
+  {
+   "id": "game",
+   "name": "ゲームみたいに続けるセット",
+   "description": "レベルと経験値、実績、ガチャ、ペット、作業の森、連続記録バッジで、作業を続けるほど楽しくなるセット。",
+   "mods": [
+    "level_xp",
+    "achievements",
+    "gacha",
+    "virtual_pet",
+    "forest",
+    "streak_badge"
+   ]
+  },
+  {
+   "id": "health",
+   "name": "体をいたわるセット",
+   "description": "水分補給、ストレッチ、姿勢、20-20-20 ルール、夜ふかし注意、こまめな休憩で、長時間の作業で体をこわさないためのセット。",
+   "mods": [
+    "water_reminder",
+    "stretch",
+    "posture_check",
+    "rule_202020",
+    "late_night",
+    "short_break"
+   ]
+  },
+  {
+   "id": "review",
+   "name": "ふりかえりセット",
+   "description": "週のグラフ、時間帯ヒートマップ、昨日との比較、自己ベスト、日報、HTML レポートで、作業をふりかえるためのセット。",
+   "mods": [
+    "week_chart",
+    "hour_heatmap",
+    "vs_yesterday",
+    "personal_best",
+    "daily_report",
+    "html_report"
+   ]
+  }
+ ]
+}

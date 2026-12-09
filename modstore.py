@@ -1,11 +1,14 @@
 """MOD ストア（公式サイトで公開中の MOD を、アプリの中からボタン1つで入れる・更新する）
 
-一覧は公式サイトの mods/index.json を読む。ダウンロードしたファイルは一覧の SHA-256 と照らし合わせ、
-違えば入れない。入れるのは Earo のいつもの追加の仕組み（mods フォルダへのコピー）を使う。
+一覧は公式サイトの mods/index.json と mods/packs.json（まとめパック）を読む。ダウンロードしたファイルは
+一覧の SHA-256 と照らし合わせ、違えば入れない。入れるのは Earo のいつもの追加の仕組み（mods フォルダへのコピー）。
 ストアから入れた MOD は config["mods"]["store"] に覚えておき、自動更新（初期はオフ）の対象にする。
+ダウンロード数・★の平均・レビューはサーバー（Supabase）から読む。だれがダウンロードしたかは送らない。
 """
 
+import difflib
 import hashlib
+import io
 import json
 import os
 import re
@@ -18,11 +21,15 @@ import urllib.request
 import webbrowser
 from tkinter import messagebox, ttk
 
+import cloud
 import core
 import earo
 
 INDEX_URL = core.WEBSITE_URL + "mods/index.json"
+PACKS_URL = core.WEBSITE_URL + "mods/packs.json"
 FILE_PATH = re.compile(r"^mods/files/[a-z0-9][a-z0-9_-]{1,39}/\d{1,4}(\.\d{1,4}){0,3}/[a-z0-9][a-z0-9_-]{1,39}\.(py|zip)$")
+SHOT_PATH = re.compile(r"^mods/files/[a-z0-9][a-z0-9_-]{1,39}/\d{1,4}(\.\d{1,4}){0,3}/shots/\d\.(png|jpg)$")
+MOD_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{1,39}$")
 MAX_DOWNLOAD = 1024 * 1024
 AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000   # 自動更新を確かめる間隔（1日）
 TLS = ssl.create_default_context()
@@ -35,7 +42,7 @@ PERMISSIONS = {
     "notify": "通知を出す", "sound": "音を鳴らす", "dialog": "ウィンドウを開く",
     "open": "フォルダやファイルを開く", "notify_filter": "ほかの MOD の通知を止める・変える",
 }
-API_APP = {1: "1.6.0", 2: "1.7.0"}   # MOD_INFO の api → 必要な WorkMonitor のバージョン
+API_APP = {1: "1.6.0", 2: "1.7.0", 3: "1.9.0"}   # MOD_INFO の api → 必要な WorkMonitor のバージョン
 AGREE_TEXT = ("MOD は利用者が作って投稿したプログラムで、このアプリと同じ権限で動きます。"
               "公開前に自動審査をしていますが、安全や動作は保証されません。\n\n"
               "MOD の利用は自己責任です。MOD の利用で生じた損害について、運営者は責任を負いません（利用規約 第8条）。\n\n"
@@ -67,6 +74,48 @@ def fetch_index():
     return [m for m in mods if m.get("versions") and FILE_PATH.match(m["versions"][0].get("file", ""))]
 
 
+def fetch_packs():
+    """まとめパック → [{"id", "name", "description", "mods": [MOD の ID]}]（読めなければ空）"""
+    try:
+        packs = json.loads(_get(PACKS_URL, 256 * 1024)).get("packs", [])
+    except (StoreError, ValueError):
+        return []
+    return [p for p in packs if MOD_ID.match(str(p.get("id", ""))) and isinstance(p.get("mods"), list)]
+
+
+def fetch_stats():
+    """MOD ごとのダウンロード数と★ → {ID: {"downloads", "rating_avg", "rating_count"}}（読めなければ空）"""
+    try:
+        rows = cloud._http("POST", "/rest/v1/rpc/wm_mod_stats", {}) or []
+    except Exception:
+        return {}
+    return {r["mod_id"]: r for r in rows if isinstance(r, dict) and "mod_id" in r}
+
+
+def fetch_reviews(mod_id, limit=5):
+    try:
+        return cloud._http("POST", "/rest/v1/rpc/wm_mod_reviews_list", {"p_mod_id": mod_id, "p_limit": limit}) or []
+    except Exception:
+        return []
+
+
+def count_download(mod_id):
+    """ダウンロード数を 1 つ増やす（だれが入れたかは送らない。失敗しても気にしない）"""
+    def worker():
+        try:
+            cloud._http("POST", "/rest/v1/rpc/wm_mod_count_download", {"p_mod_id": mod_id})
+        except Exception:
+            pass
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def fetch_image(path):
+    """スクリーンショットの画像の中身（公開している場所のものだけ）"""
+    if not SHOT_PATH.match(path or ""):
+        raise StoreError("画像の場所がおかしいです")
+    return _get(core.WEBSITE_URL + path, 2 * 1024 * 1024)
+
+
 def download(version):
     """公開中の版のファイルを取ってきて、一覧の SHA-256 と同じか確かめる → 中身"""
     path = version.get("file", "")
@@ -90,6 +139,73 @@ def usable(version):
     return int(version.get("api", 1) or 1) <= earo.API_VERSION
 
 
+def with_requires(app, mods_by_id, targets):
+    """入れる MOD に、まだ入っていない「必要な MOD」を足す → (入れる順のリスト, 見つからない ID)"""
+    result, missing, seen = [], [], set()
+
+    def visit(m, depth=0):
+        if m["id"] in seen or depth > 20:
+            return
+        seen.add(m["id"])
+        for req in m["versions"][0].get("requires", []):
+            if req in app.earo.mods:
+                continue
+            if req in mods_by_id:
+                visit(mods_by_id[req], depth + 1)
+            elif req not in missing:
+                missing.append(req)
+        result.append(m)
+    for t in targets:
+        visit(t)
+    return result, missing
+
+
+# ===== 差分（更新する前に、何が変わるかを見る） =====
+def files_of_download(name, data):
+    """ダウンロードしたファイル → {MOD の中のパス: 中身}"""
+    if name.endswith(".py"):
+        return {name: data}
+    files = {}
+    with zipfile_open(data) as z:
+        for info in z.infolist():
+            if not info.is_dir() and info.file_size < MAX_DOWNLOAD:
+                parts = info.filename.split("/", 1)
+                files[parts[1] if len(parts) == 2 else parts[0]] = z.read(info)
+    return files
+
+
+def zipfile_open(data):
+    import zipfile
+    return zipfile.ZipFile(io.BytesIO(data))
+
+
+def make_diff(app, mod, data):
+    """入っている版とダウンロードした版の差分 → (追加した行数, 消した行数, 差分の文)"""
+    local = app.earo.mods.get(mod["id"])
+    old = earo.mod_files(local.path, local.is_pkg) if local else {}
+    if local and not local.is_pkg:
+        old = {f"{mod['id']}.py": next(iter(old.values()), b"")}
+    new = files_of_download(mod["versions"][0]["file"].rsplit("/", 1)[1], data)
+    added = removed = 0
+    out = []
+    for path in sorted(set(old) | set(new)):
+        def text(b):
+            try:
+                return b.decode("utf-8-sig").splitlines()
+            except (UnicodeDecodeError, AttributeError):
+                return ["（文字ではないファイル）"]
+        a, b = text(old.get(path, b"")), text(new.get(path, b""))
+        if a == b:
+            continue
+        for line in difflib.unified_diff(a, b, f"いまの版/{path}", f"新しい版/{path}", lineterm="", n=2):
+            if line.startswith("+") and not line.startswith("+++"):
+                added += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                removed += 1
+            out.append(line)
+    return added, removed, "\n".join(out) or "（中身は同じです）"
+
+
 # ===== 入れる・更新する =====
 def install(app, mod, data):
     """ダウンロードした MOD を入れる（画面のスレッドで呼ぶ）→ 入った Earo の Mod"""
@@ -108,8 +224,12 @@ def install(app, mod, data):
             raise StoreError("MOD の名前が一覧と違うため、入れませんでした")
         installed = loader.install(plan, active=active,
                                    note=f"MOD ストアから{'更新' if updating else '追加'}しました（v{v['version']}）")
-    loader.settings.setdefault("store", {})[mod["id"]] = {"version": v["version"], "sha256": v["sha256"]}
+    rec = loader.settings.setdefault("store", {}).get(mod["id"], {})
+    loader.settings["store"][mod["id"]] = {"version": v["version"], "sha256": v["sha256"],
+                                           "pinned": bool(rec.get("pinned")) and updating}
     core.save_config(app.config)
+    if not updating:
+        count_download(mod["id"])
     return installed
 
 
@@ -131,7 +251,8 @@ def state_of(app, mod):
 
 # ===== 自動更新 =====
 def auto_update(app, done=None):
-    """ストアから入れた MOD に新しい版があれば入れる（自動更新がオンのとき・1日1回）"""
+    """ストアから入れた MOD に新しい版があれば入れる（自動更新がオンのとき・1日1回）。
+    「知らせるだけ」のときは、通知だけして入れない（MOD ストアで差分を見てから入れる）"""
     def worker():
         try:
             mods = fetch_index()
@@ -142,10 +263,20 @@ def auto_update(app, done=None):
     threading.Thread(target=worker, daemon=True).start()
 
 
-def _apply_updates(app, mods, done):
+def update_targets(app, mods):
     store = app.earo.settings.get("store", {})
-    targets = [m for m in mods if m["id"] in store and m["id"] in app.earo.mods and state_of(app, m)[0] == "update"]
+    return [m for m in mods if m["id"] in store and not store[m["id"]].get("pinned")
+            and m["id"] in app.earo.mods and state_of(app, m)[0] == "update"]
+
+
+def _apply_updates(app, mods, done):
+    targets = update_targets(app, mods)
     if not targets:
+        return
+    if app.earo.settings.get("auto_update_mode", "auto") == "ask":
+        names = "、".join(m["name"] for m in targets[:3]) + (f" ほか {len(targets) - 3} 個" if len(targets) > 3 else "")
+        app._notify(f"{names} に新しいバージョンがあります。MOD ストアの「更新がある」で、差分を見てから入れられます。",
+                    "MOD の更新")
         return
 
     def worker():
@@ -175,6 +306,61 @@ def _install_updates(app, results, done):
                     "MOD を自動で更新しました")
     if done:
         done(updated, failed)
+
+
+class DiffDialog(tk.Toplevel):
+    """更新する前の差分の確認。左に MOD、右に差分。「更新する」で True"""
+
+    def __init__(self, parent, app, items):
+        super().__init__(parent)
+        self.result = False
+        self.items = items   # [(mod, added, removed, text)]
+        s = app.root.winfo_fpixels("1i") / 96
+        self.title("更新の確認（差分）")
+        self.transient(parent)
+        self.geometry(f"{int(900 * s)}x{int(560 * s)}")
+        f = ttk.Frame(self, padding=12)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=f"{len(items)} 個の MOD を更新します。変わるところを確かめてください（+ が足される行、- が消える行）。") \
+            .pack(anchor="w")
+        body = ttk.Frame(f)
+        body.pack(fill="both", expand=True, pady=(8, 0))
+        self.lst = tk.Listbox(body, width=28, exportselection=False, font=("Yu Gothic UI", 10))
+        self.lst.pack(side="left", fill="y")
+        for m, a, r, _ in items:
+            self.lst.insert("end", f"{m['name']}  +{a} / -{r}")
+        self.lst.bind("<<ListboxSelect>>", lambda e: self.show())
+        self.txt = tk.Text(body, wrap="none", font=("Consolas", 10), bg="#1e1e1e" if app.dark else "#ffffff",
+                           fg="#d4d4d4" if app.dark else "#1d2330")
+        self.txt.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        self.txt.tag_configure("add", foreground="#22a06b")
+        self.txt.tag_configure("del", foreground="#d9534f")
+        self.txt.tag_configure("head", foreground="#4f6bed")
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=(10, 0))
+        ttk.Button(b, text="やめる", command=self.destroy).pack(side="right")
+        ttk.Button(b, text="更新する", style="Accent.TButton", command=self.ok).pack(side="right", padx=8)
+        self.lst.selection_set(0)
+        self.show()
+        self.grab_set()
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def show(self):
+        sel = self.lst.curselection()
+        if not sel:
+            return
+        _, _, _, text = self.items[sel[0]]
+        self.txt.configure(state="normal")
+        self.txt.delete("1.0", "end")
+        for line in text.splitlines():
+            tag = "head" if line.startswith(("@@", "---", "+++")) else "add" if line.startswith("+") \
+                else "del" if line.startswith("-") else ""
+            self.txt.insert("end", line + "\n", tag)
+        self.txt.configure(state="disabled")
+
+    def ok(self):
+        self.result = True
+        self.destroy()
 
 
 # ===== 画面 =====
@@ -212,16 +398,24 @@ def short(text, n):
 class StoreWindow(tk.Toplevel):
     FILTERS = [("all", "🧩", "すべて"), ("new", "＋", "まだ入れていない"), ("installed", "✓", "入れている"),
                ("update", "↻", "更新がある")]
-    SORTS = {"new": "新しい順", "name": "名前順"}
+    SORTS = {"popular": "人気順", "rating": "評価が高い順", "new": "新しい順", "name": "名前順"}
 
-    def __init__(self, app, parent, decorate=None):
+    def __init__(self, app, parent, decorate=None, select=None, pack=None):
         super().__init__(parent)
         self.app, self.parent = app, parent
+        # 開いた画面が操作を独り占めしていたら（設定画面など）、閉じたときに戻す
+        try:
+            self._parent_grab = str(parent.grab_current()) == str(parent)
+        except tk.TclError:
+            self._parent_grab = False
         self.mods, self.by_id, self.cards = [], {}, {}
+        self.packs, self.stats = [], {}
         self.selected_id = None
         self.filter = "all"
         self.busy = False
         self.updates = 0
+        self._focus = (select, pack)   # 導入リンクで開いたときに選ぶ MOD・パック
+        self._images = []              # 表示中のスクリーンショット（消えないように持っておく）
         self.s = app.root.winfo_fpixels("1i") / 96   # 画面の拡大率
         self.c = palette(app)
         self.title("MOD ストア - WorkMonitor")
@@ -310,7 +504,7 @@ class StoreWindow(tk.Toplevel):
         self.e_search = ttk.Entry(row, textvariable=self.v_q, font=(FONT, 11))
         self.e_search.pack(side="left", fill="x", expand=True, ipady=self.px(2))
         self.v_q.trace_add("write", lambda *a: self._later_render())
-        self.v_sort = tk.StringVar(value=self.SORTS["new"])
+        self.v_sort = tk.StringVar(value=self.SORTS["popular"])
         cb = ttk.Combobox(row, textvariable=self.v_sort, values=list(self.SORTS.values()), state="readonly", width=10,
                           font=(FONT, 10))
         cb.pack(side="left", padx=(self.px(10), 0))
@@ -341,12 +535,43 @@ class StoreWindow(tk.Toplevel):
             for w in (item, a, b, n):
                 w.bind("<Button-1>", lambda e, k=key: self.set_filter(k))
             self.nav[key] = (item, a, b, n)
+        # まとめパック（読み込んだら並べる）
+        self.pack_area = tk.Frame(side, bg=c["page"])
+        self.pack_area.pack(fill="x", pady=(self.px(14), 0))
         tk.Frame(side, bg=c["page"], height=self.px(16)).pack()
         tip = ("⚠ MOD の利用は自己責任です（利用規約 第8条）。自動審査は安全を保証しません。"
                "「中身を見る」で内容を確かめてから入れてください。")
         tk.Label(side, text=jp(tip), font=(FONT, 9), fg=self.c["orange"][0], bg=c["page"], wraplength=self.px(180),
                  justify="left").pack(anchor="w", padx=self.px(8))
         self._paint_nav()
+
+    def _build_packs(self):
+        c = self.c
+        for w in self.pack_area.winfo_children():
+            w.destroy()
+        for key in [k for k in self.nav if k.startswith("pack:")]:
+            del self.nav[key]
+        if not self.packs:
+            return
+        tk.Label(self.pack_area, text="まとめパック", font=(FONT, 9, "bold"), fg=c["sub"], bg=c["page"]) \
+            .pack(anchor="w", padx=self.px(8), pady=(0, self.px(6)))
+        for p in self.packs:
+            key = f"pack:{p['id']}"
+            item = tk.Frame(self.pack_area, bg=c["page"], cursor="hand2")
+            item.pack(fill="x", pady=self.px(1))
+            a = tk.Label(item, text="📦", width=2, font=(FONT, 11), bg=c["page"], fg=c["sub"])
+            a.pack(side="left", padx=(self.px(8), self.px(4)), pady=self.px(6))
+            b = tk.Label(item, text=short(p.get("name", p["id"]), 12), font=(FONT, 10), bg=c["page"], fg=c["text"], anchor="w")
+            b.pack(side="left", fill="x", expand=True)
+            n = tk.Label(item, text=str(len(p["mods"])), font=(FONT, 9), bg=c["page"], fg=c["sub"])
+            n.pack(side="right", padx=self.px(10))
+            for w in (item, a, b, n):
+                w.bind("<Button-1>", lambda e, k=key: self.set_filter(k))
+            self.nav[key] = (item, a, b, n)
+        self._paint_nav()
+
+    def pack_of(self, key):
+        return next((p for p in self.packs if f"pack:{p['id']}" == key), None)
 
     def _paint_nav(self):
         c = self.c
@@ -367,11 +592,16 @@ class StoreWindow(tk.Toplevel):
     # ---- 右（選んだ MOD の詳しい情報） ----
     def _build_detail(self, body):
         c = self.c
-        outer = tk.Frame(body, bg=c["line"], width=self.px(330))
+        outer = tk.Frame(body, bg=c["line"], width=self.px(340))
         outer.pack(side="right", fill="y", padx=(0, self.px(14)), pady=self.px(14))
         outer.pack_propagate(False)
-        self.detail = tk.Frame(outer, bg=c["card"])
-        self.detail.pack(fill="both", expand=True, padx=1, pady=1)
+        # 説明・画像・レビューで長くなるので、ここだけスクロールできるようにする
+        self.detail_canvas = tk.Canvas(outer, bg=c["card"], highlightthickness=0)
+        self.detail_canvas.pack(fill="both", expand=True, padx=1, pady=1)
+        self.detail = tk.Frame(self.detail_canvas, bg=c["card"])
+        win = self.detail_canvas.create_window(0, 0, window=self.detail, anchor="nw")
+        self.detail.bind("<Configure>", lambda e: self.detail_canvas.configure(scrollregion=self.detail_canvas.bbox("all")))
+        self.detail_canvas.bind("<Configure>", lambda e: self.detail_canvas.itemconfigure(win, width=e.width))
 
     def show_detail(self):
         c = self.c
@@ -380,6 +610,7 @@ class StoreWindow(tk.Toplevel):
             w.destroy()
         m = self.by_id.get(self.selected_id)
         pad = self.px(18)
+        self.detail_canvas.yview_moveto(0)
         if not m:
             tk.Label(d, text="🧩", font=(FONT, 30), bg=c["card"], fg=c["sub"]).pack(pady=(self.px(80), self.px(6)))
             tk.Label(d, text="MOD を選ぶと、ここに\n詳しい情報が出ます", font=(FONT, 10), bg=c["card"], fg=c["sub"],
@@ -395,6 +626,11 @@ class StoreWindow(tk.Toplevel):
         tk.Label(names, text=m["name"], font=(FONT, 13, "bold"), bg=c["card"], fg=c["text"], anchor="w",
                  wraplength=self.px(220), justify="left").pack(anchor="w")
         tk.Label(names, text=f"v{m['version']} ・ {m['author']}", font=(FONT, 9), bg=c["card"], fg=c["sub"]).pack(anchor="w")
+        st = self.stats.get(m["id"], {})
+        if st:
+            stars = f"★ {float(st['rating_avg']):.1f}（{st['rating_count']} 件）" if st.get("rating_count") else "★ まだ評価なし"
+            tk.Label(names, text=f"{stars} ・ ⬇ {st.get('downloads', 0)}", font=(FONT, 9), bg=c["card"],
+                     fg=c["orange"][0]).pack(anchor="w")
         badge, kind = STATE_STYLE[state]
         if state == "update":
             badge = label.replace("更新あり", "↻ 更新あり")
@@ -417,9 +653,23 @@ class StoreWindow(tk.Toplevel):
         def section(title):
             tk.Label(d, text=title, font=(FONT, 9, "bold"), bg=c["card"], fg=c["sub"]).pack(anchor="w", padx=pad,
                                                                                          pady=(self.px(14), self.px(4)))
+        # スクリーンショット（あれば。読み込みは裏で）
+        shots = v.get("screenshots") or []
+        if shots:
+            self.shot_box = tk.Frame(d, bg=c["card"])
+            self.shot_box.pack(fill="x", padx=pad, pady=(self.px(12), 0))
+            tk.Label(self.shot_box, text="画像を読み込んでいます…", font=(FONT, 9), bg=c["card"], fg=c["sub"]).pack(anchor="w")
+            self._load_shot(m["id"], shots, 0)
         section("説明")
         tk.Label(d, text=jp(m["description"]), font=(FONT, 10), bg=c["card"], fg=c["text"], wraplength=self.px(290),
                  justify="left").pack(anchor="w", padx=pad)
+        reqs = v.get("requires") or []
+        if reqs:
+            names_ = [self.by_id[r]["name"] if r in self.by_id else r for r in reqs]
+            have = [r for r in reqs if r in self.app.earo.mods]
+            tk.Label(d, text=jp(f"必要な MOD: {'、'.join(names_)}" + ("" if len(have) == len(reqs) else "（いっしょに入れます）")),
+                     font=(FONT, 9), bg=c["card"], fg=c["orange"][0], wraplength=self.px(290), justify="left") \
+                .pack(anchor="w", padx=pad, pady=(self.px(4), 0))
         if v.get("changes"):
             section(f"v{v['version']} の更新内容")
             tk.Label(d, text=jp(v["changes"]), font=(FONT, 9), bg=c["card"], fg=c["text"], wraplength=self.px(290),
@@ -432,11 +682,76 @@ class StoreWindow(tk.Toplevel):
         box.pack(fill="x", padx=pad)
         self.pills(box, [(PERMISSIONS.get(p, p), "orange" if p in ("network", "file_write", "wm_logs", "notify_filter")
                           else "blue") for p in perms], self.px(290), c["card"])
+        section("レビュー")
+        self.review_box = tk.Frame(d, bg=c["card"])
+        self.review_box.pack(fill="x", padx=pad)
+        tk.Label(self.review_box, text="読み込んでいます…", font=(FONT, 9), bg=c["card"], fg=c["sub"]).pack(anchor="w")
+        self.button(d, "★ サイトでレビューを書く", lambda: webbrowser.open(core.MODS_URL + f"?q={m['id']}#find")) \
+            .pack(anchor="w", padx=pad, pady=(self.px(6), 0))
+        self._load_reviews(m["id"])
         section("情報")
         when = str(m.get("updated", ""))[:10]
         tk.Label(d, text=f"ID: {m['id']}\n大きさ: {v['size'] / 1024:.1f}KB ・ 公開: {when}\n"
                          f"必要: WorkMonitor {API_APP.get(v.get('api', 1), '最新版')} 以降",
                  font=(FONT, 9), bg=c["card"], fg=c["sub"], justify="left").pack(anchor="w", padx=pad)
+
+    def _load_reviews(self, mod_id):
+        def worker():
+            rows = fetch_reviews(mod_id)
+            self.app.events.put(lambda: self._show_reviews(mod_id, rows))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_reviews(self, mod_id, rows):
+        if not self.winfo_exists() or mod_id != self.selected_id or not self.review_box.winfo_exists():
+            return
+        c = self.c
+        for w in self.review_box.winfo_children():
+            w.destroy()
+        if not rows:
+            tk.Label(self.review_box, text="まだレビューはありません", font=(FONT, 9), bg=c["card"], fg=c["sub"]).pack(anchor="w")
+        for r in rows[:4]:
+            stars = "★" * int(r.get("rating", 0)) + "☆" * (5 - int(r.get("rating", 0)))
+            when = str(r.get("updated_at", ""))[:10]
+            tk.Label(self.review_box, text=f"{stars}  {when}" + ("（あなた）" if r.get("mine") else ""), font=(FONT, 9),
+                     bg=c["card"], fg=c["orange"][0]).pack(anchor="w", pady=(self.px(4), 0))
+            if r.get("comment"):
+                tk.Label(self.review_box, text=jp(r["comment"]), font=(FONT, 9), bg=c["card"], fg=c["text"],
+                         wraplength=self.px(290), justify="left").pack(anchor="w")
+
+    def _load_shot(self, mod_id, shots, index):
+        def worker():
+            try:
+                data, err = fetch_image(shots[index]), None
+            except StoreError as e:
+                data, err = None, str(e)
+            self.app.events.put(lambda: self._show_shot(mod_id, shots, index, data, err))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_shot(self, mod_id, shots, index, data, err):
+        if not self.winfo_exists() or mod_id != self.selected_id or not self.shot_box.winfo_exists():
+            return
+        c = self.c
+        for w in self.shot_box.winfo_children():
+            w.destroy()
+        if data is None:
+            tk.Label(self.shot_box, text="画像を読み込めませんでした", font=(FONT, 9), bg=c["card"], fg=c["sub"]).pack(anchor="w")
+            return
+        try:
+            from PIL import Image, ImageTk
+            img = Image.open(io.BytesIO(data))
+            img.thumbnail((self.px(290), self.px(200)))
+            photo = ImageTk.PhotoImage(img)
+        except Exception:
+            tk.Label(self.shot_box, text="画像を表示できませんでした", font=(FONT, 9), bg=c["card"], fg=c["sub"]).pack(anchor="w")
+            return
+        self._images = [photo]
+        tk.Label(self.shot_box, image=photo, bg=c["card"]).pack(anchor="w")
+        if len(shots) > 1:
+            row = tk.Frame(self.shot_box, bg=c["card"])
+            row.pack(anchor="w", pady=(self.px(4), 0))
+            for i in range(len(shots)):
+                self.button(row, f"{i + 1}", lambda i=i: self._load_shot(mod_id, shots, i),
+                            primary=i == index, width=3).pack(side="left", padx=(0, self.px(4)))
 
     # ---- 中央（カード） ----
     def _build_grid(self, body):
@@ -459,8 +774,10 @@ class StoreWindow(tk.Toplevel):
 
     def _wheel(self, e):
         try:
-            if str(e.widget).startswith(str(self)) and self.winfo_exists():
-                self.canvas.yview_scroll(int(-e.delta / 120) * 3, "units")
+            if not self.winfo_exists() or not str(e.widget).startswith(str(self)):
+                return
+            target = self.detail_canvas if str(e.widget).startswith(str(self.detail_canvas)) else self.canvas
+            target.yview_scroll(int(-e.delta / 120) * 3, "units")
         except tk.TclError:
             pass
 
@@ -492,6 +809,11 @@ class StoreWindow(tk.Toplevel):
                  anchor="w").pack(anchor="w", fill="x")
         tk.Label(names, text=f"{short(m['author'], 14)} ・ v{m['version']}", font=(FONT, 9), bg=c["card"],
                  fg=c["sub"], anchor="w").pack(anchor="w", fill="x")
+        st = self.stats.get(m["id"], {})
+        if st:
+            stars = f"★ {float(st['rating_avg']):.1f}" if st.get("rating_count") else "★ -"
+            tk.Label(names, text=f"{stars}   ⬇ {st.get('downloads', 0)}", font=(FONT, 9), bg=c["card"],
+                     fg=c["orange"][0], anchor="w").pack(anchor="w", fill="x")
         desc = tk.Label(inner, text=jp(short(m["description"], 70)), font=(FONT, 9), bg=c["card"], fg=c["text"],
                         wraplength=getattr(self, "desc_wrap", self.px(220)), justify="left", anchor="nw", height=3)
         desc.pack(anchor="w", fill="x", pady=(self.px(8), 0))
@@ -566,11 +888,43 @@ class StoreWindow(tk.Toplevel):
             pass
         self.grab_release()
         self.destroy()
-        if self.parent.winfo_exists():
+        if getattr(self.app, "store", None) is self:
+            self.app.store = None
+        if self._parent_grab and self.parent.winfo_exists():
             try:
                 self.parent.grab_set()   # 設定画面に操作を戻す
             except tk.TclError:
                 pass
+
+    def focus_on(self, select=None, pack=None):
+        """導入リンクで開いたとき: その MOD・パックを選んで、入れるか聞く（リンクを開いただけでは入れない）"""
+        if not self.mods:
+            self._focus = (select, pack)   # 一覧を読み込んだあとで
+            return
+        if pack:
+            key = f"pack:{pack}"
+            if self.pack_of(key):
+                self.set_filter(key)
+                if messagebox.askyesno("MOD ストア", f"まとめパック「{self.pack_of(key)['name']}」を開きました。\n"
+                                       "まだ入れていない MOD をまとめて入れますか？（中身は右の一覧で確かめられます）",
+                                       parent=self):
+                    self.install_pack(self.pack_of(key))
+            else:
+                messagebox.showinfo("MOD ストア", f"まとめパック「{pack}」は見つかりませんでした。", parent=self)
+        if select:
+            m = self.by_id.get(select)
+            if not m:
+                messagebox.showinfo("MOD ストア", f"MOD「{select}」は見つかりませんでした（公開をやめた可能性があります）。",
+                                    parent=self)
+                return
+            self.v_q.set("")
+            self.set_filter("all")
+            self.select(select)
+            state = state_of(self.app, m)[0]
+            if state in ("new", "update") and messagebox.askyesno(
+                    "MOD ストア", f"「{m['name']}」を{'入れ' if state == 'new' else '更新し'}ますか？\n"
+                    f"作者: {m['author']} ・ v{m['version']}\n\n{m['description']}", parent=self):
+                self.act(m)
 
     def status(self, text):
         if self.winfo_exists():
@@ -584,10 +938,12 @@ class StoreWindow(tk.Toplevel):
                 mods, err = fetch_index(), None
             except StoreError as e:
                 mods, err = None, str(e)
-            self.app.events.put(lambda: self._loaded(mods, err))
+            packs = fetch_packs() if mods else []
+            stats = fetch_stats() if mods else {}
+            self.app.events.put(lambda: self._loaded(mods, err, packs, stats))
         threading.Thread(target=worker, daemon=True).start()
 
-    def _loaded(self, mods, err):
+    def _loaded(self, mods, err, packs=(), stats=None):
         if not self.winfo_exists():
             return
         if err:
@@ -596,6 +952,9 @@ class StoreWindow(tk.Toplevel):
         self.app.earo.scan()   # 手で入れたり消したりしたものも反映
         self.mods = mods
         self.by_id = {m["id"]: m for m in mods}
+        self.packs = [dict(p, mods=[x for x in p["mods"] if x in self.by_id]) for p in packs]
+        self.stats = stats or {}
+        self._build_packs()
         for parts in self.cards.values():
             parts["frame"].destroy()
         self.cards = {}
@@ -605,6 +964,10 @@ class StoreWindow(tk.Toplevel):
             self.selected_id = None
         self.render()
         self.show_detail()
+        select, pack = self._focus
+        self._focus = (None, None)
+        if select or pack:
+            self.after(200, lambda: self.focus_on(select, pack))
 
     def _later_render(self):
         if getattr(self, "_render_job", None):
@@ -614,9 +977,10 @@ class StoreWindow(tk.Toplevel):
     def visible(self):
         q = [w for w in self.v_q.get().lower().split() if w]
         result, counts = [], {k: 0 for k, _, _ in self.FILTERS}
+        pack = self.pack_of(self.filter)
         for m in self.mods:
             state = state_of(self.app, m)[0]
-            text = f"{m['name']} {m['author']} {m['description']} {m['id']}".lower()
+            text = f"{m['name']} {m['author']} {m['description']} {m['id']} {' '.join(m.get('tags', []))}".lower()
             if not all(w in text for w in q):
                 continue
             group = {"new": "new", "update": "update", "installed": "installed", "manual": "installed"}.get(state)
@@ -625,12 +989,23 @@ class StoreWindow(tk.Toplevel):
                 counts[group] += 1
             if state == "update":
                 counts["installed"] += 1   # 更新があるものも「入れている」に数える
-            if self.filter == "all" or self.filter == group or (self.filter == "installed" and state == "update"):
+            if pack:
+                if m["id"] in pack["mods"]:
+                    result.append(m)
+            elif self.filter == "all" or self.filter == group or (self.filter == "installed" and state == "update"):
                 result.append(m)
-        if self.v_sort.get() == self.SORTS["name"]:
+        sort = next((k for k, v in self.SORTS.items() if v == self.v_sort.get()), "popular")
+        st = lambda m: self.stats.get(m["id"], {})   # noqa: E731
+        if sort == "name":
             result.sort(key=lambda m: m["name"])
+        elif sort == "popular":
+            result.sort(key=lambda m: (-int(st(m).get("downloads") or 0), m["name"]))
+        elif sort == "rating":
+            result.sort(key=lambda m: (-float(st(m).get("rating_avg") or 0), -int(st(m).get("rating_count") or 0), m["name"]))
         else:
             result.sort(key=lambda m: (str(m.get("updated", "")), m["name"]), reverse=True)
+        if pack:   # パックは決めた順に
+            result.sort(key=lambda m: pack["mods"].index(m["id"]))
         return result, counts
 
     def render(self):
@@ -656,11 +1031,31 @@ class StoreWindow(tk.Toplevel):
         for parts in self.cards.values():
             parts["frame"].grid_forget()
         self.empty.grid_forget()
+        if getattr(self, "banner", None) is not None:
+            self.banner.destroy()
+            self.banner = None
         for col in range(6):
             self.grid_frame.columnconfigure(col, weight=1 if col < self.ncols else 0, uniform="card" if col < self.ncols else "")
         gap = self.px(6)
+        first = 0
+        pack = self.pack_of(self.filter)
+        if pack:   # まとめパックの説明と「まとめて入れる」
+            c = self.c
+            self.banner = tk.Frame(self.grid_frame, bg=c["soft"])
+            self.banner.grid(row=0, column=0, columnspan=self.ncols, sticky="ew", padx=gap, pady=gap)
+            tk.Label(self.banner, text=f"📦 {pack['name']}", font=(FONT, 13, "bold"), bg=c["soft"], fg=c["text"]) \
+                .pack(anchor="w", padx=self.px(14), pady=(self.px(10), 0))
+            tk.Label(self.banner, text=jp(pack.get("description", "")), font=(FONT, 9), bg=c["soft"], fg=c["text"],
+                     wraplength=max(self.px(300), self.canvas.winfo_width() - self.px(60)), justify="left") \
+                .pack(anchor="w", padx=self.px(14), pady=(self.px(4), 0))
+            todo = [self.by_id[i] for i in pack["mods"] if state_of(self.app, self.by_id[i])[0] in ("new", "update")]
+            self.button(self.banner, f"まとめて入れる（{len(todo)} 個）" if todo else "✓ すべて入っています",
+                        lambda: self.install_pack(pack), primary=bool(todo),
+                        state="normal" if todo and not self.busy else "disabled") \
+                .pack(anchor="w", padx=self.px(14), pady=self.px(10))
+            first = 1
         for i, m in enumerate(self.order):
-            self.cards[m["id"]]["frame"].grid(row=i // self.ncols, column=i % self.ncols, sticky="nsew",
+            self.cards[m["id"]]["frame"].grid(row=first + i // self.ncols, column=i % self.ncols, sticky="nsew",
                                               padx=gap, pady=gap)
         if not self.order:
             text = "条件に合う MOD がありません" if self.mods else "読み込んでいます…"
@@ -704,12 +1099,32 @@ class StoreWindow(tk.Toplevel):
         if not m or self.busy or state_of(self.app, m)[0] == "incompatible" or not self._agreed():
             return
         self.select(m["id"])
-        self._run([m])
+        self._start([m])
 
     def update_all(self):
         targets = [m for m in self.mods if state_of(self.app, m)[0] == "update"]
         if targets and not self.busy and self._agreed():
-            self._run(targets)
+            self._start(targets)
+
+    def install_pack(self, pack):
+        targets = [self.by_id[i] for i in pack["mods"] if i in self.by_id and state_of(self.app, self.by_id[i])[0] in ("new", "update")]
+        if targets and not self.busy and self._agreed():
+            self._start(targets)
+
+    def _start(self, targets):
+        """必要な MOD も足して、入れる"""
+        todo, missing = with_requires(self.app, self.by_id, targets)
+        todo = [m for m in todo if state_of(self.app, m)[0] != "incompatible"]
+        extra = [m for m in todo if m not in targets]
+        if missing:
+            messagebox.showwarning("MOD ストア", "必要な MOD が見つからないため、入れられないものがあります: "
+                                   + "、".join(missing), parent=self)
+            return
+        if extra and not messagebox.askyesno(
+                "MOD ストア", "次の MOD が必要なので、いっしょに入れます。よいですか？\n\n"
+                + "\n".join(f"・{m['name']}（{m['author']}）" for m in extra), parent=self):
+            return
+        self._run(todo)
 
     def _run(self, targets):
         self.busy = True
@@ -733,6 +1148,23 @@ class StoreWindow(tk.Toplevel):
         threading.Thread(target=worker, daemon=True).start()
 
     def _downloaded(self, results):
+        # 更新するもの（もう入っているもの）は、入れ替える前に差分を見てもらう
+        updates = [(m, data) for m, data, err in results if data is not None and m["id"] in self.app.earo.mods
+                   and state_of(self.app, m)[0] == "update"]
+        if updates:
+            items = [(m, *make_diff(self.app, m, data)) for m, data in updates]
+            dlg = DiffDialog(self, self.app, items)
+            self.wait_window(dlg)
+            if not dlg.result:
+                skip = {m["id"] for m, _ in updates}
+                results = [r for r in results if r[0]["id"] not in skip]
+                if not results:
+                    self.busy = False
+                    if self.winfo_exists():
+                        self.render()
+                        self.show_detail()
+                        self.status("更新をやめました")
+                    return
         done, failed = [], []
         for m, data, err in results:
             if data is not None:

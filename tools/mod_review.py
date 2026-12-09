@@ -31,7 +31,9 @@ MAX_FILE = 1024 * 1024
 MAX_TOTAL = 2 * 1024 * 1024
 MAX_LINE = 2000
 MAX_STRING = 5000
-API_VERSION = 2   # earo.API_VERSION と同じ
+API_VERSION = 3   # earo.API_VERSION と同じ
+# 機能 → それを使うのに必要な MOD_INFO の api
+API_FEATURES = {"open_path": 2, "notify_filter": 2, "setting": 3}
 ALLOWED_EXT = {".py", ".txt", ".md", ".json", ".csv", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".wav"}
 
 # ---- 使えないモジュール（理由） ----
@@ -146,6 +148,7 @@ class Review:
     def __init__(self):
         self.findings = []
         self.permissions = set()
+        self.features = set()   # 新しい api が必要な機能（API_FEATURES）
 
     def block(self, message, file="", line=0):
         self.findings.append({"level": "block", "file": file, "line": line, "message": message})
@@ -265,6 +268,20 @@ def check_entry(tree, path, review):
     if not isinstance(api, int) or api < 1 or api > API_VERSION:
         review.block(f"MOD_INFO の api は {API_VERSION} 以下の整数にしてください。", path)
     clean["api"] = api if isinstance(api, int) else 1
+    # 必要な MOD（ほかの MOD の ID のリスト）
+    requires = info.get("requires", [])
+    if not isinstance(requires, list) or len(requires) > 10 or \
+            not all(isinstance(x, str) and MOD_ID.match(x) for x in requires):
+        review.block("MOD_INFO の requires は、必要な MOD の名前（ID）のリストにしてください（10 個まで）。", path)
+        requires = []
+    clean["requires"] = sorted(set(requires))
+    # タグ（一覧での絞り込み用）
+    tags = info.get("tags", [])
+    if not isinstance(tags, list) or len(tags) > 5 or \
+            not all(isinstance(x, str) and 0 < len(x.strip()) <= 12 and not HIDDEN_CHARS.search(x) for x in tags):
+        review.block("MOD_INFO の tags は、12 文字までの文字のリストにしてください（5 個まで）。", path)
+        tags = []
+    clean["tags"] = [" ".join(t.split()) for t in tags]
     return clean
 
 
@@ -358,6 +375,10 @@ class Scanner(ast.NodeVisitor):
             last = name.split(".")[-1]
             if last == "open_path":
                 self.r.permissions.add("open")
+                self.r.features.add("open_path")
+            if last == "setting" or (last == "on" and node.args and isinstance(node.args[0], ast.Constant)
+                                     and node.args[0].value == "setting_change"):
+                self.r.features.add("setting")
             if last == "add_panel":
                 self.r.permissions.add("panel")
             elif last == "notify":
@@ -370,6 +391,7 @@ class Scanner(ast.NodeVisitor):
                     self.r.permissions.add("discord")
                 elif kind == "notify":
                     self.r.permissions.add("notify_filter")
+                    self.r.features.add("notify_filter")
             elif name.startswith(("tkinter.messagebox", "tkinter.filedialog", "tkinter.simpledialog", "tkinter.Toplevel")) \
                     or name in ("Toplevel", "tk.Toplevel"):
                 self.r.permissions.add("dialog")
@@ -511,6 +533,11 @@ def review_mod(file_name, data, bandit=True):
                     for pattern, what in SENSITIVE_STRINGS:
                         if pattern.search(text):
                             r.block(f"{what}を指す文字が含まれています。", name)
+        need = max([API_FEATURES[f] for f in r.features] + [1])
+        if info and info.get("api", 1) < need:
+            names = "、".join(sorted(f for f in r.features if API_FEATURES[f] > info.get("api", 1)))
+            r.block(f"{names} を使うときは、MOD_INFO の api を {need} 以上にしてください"
+                    f"（古い WorkMonitor で入れたときに分かるように）。", entry)
         if bandit and r.ok:
             run_bandit(files, r)
     report = {
@@ -520,6 +547,17 @@ def review_mod(file_name, data, bandit=True):
         "sha256": hashlib.sha256(data).hexdigest(),
     }
     return {"ok": r.ok, "mod_id": mod_id, "kind": kind, "info": info, "files": files, "report": report}
+
+
+def scan_local(files):
+    """アプリの中で、入っている MOD を調べる（Earo の「使う前の許可」用）。files は {MOD の中のパス: 中身}。
+    → (この MOD が行うこと, 公開する MOD では使えない書き方の説明のリスト)。名前や MOD_INFO の形は問わない"""
+    r = Review()
+    for name, content in sorted(files.items()):
+        if name.endswith(".py"):
+            scan_source(name, content, r, entry=False)
+    blocks = [f["message"] for f in r.findings if f["level"] == "block"]
+    return sorted(r.permissions), blocks
 
 
 def version_key(v):

@@ -18,7 +18,8 @@ const FEATURES = [
   ['sound', '音'], ['dialog', 'ウィンドウ'], ['network', '通信する'], ['open', 'ファイルを開く'], ['notify_filter', '通知の調整'],
 ];
 // MOD_INFO の api → 必要な WorkMonitor のバージョン
-const API_APP = { 1: '1.6.0', 2: '1.7.0' };
+const API_APP = { 1: '1.6.0', 2: '1.7.0', 3: '1.9.0' };
+const MAX_SHOT = 300 * 1024;   // 投稿するスクリーンショット 1 枚の大きさ
 const STATUS = { pending: ['審査待ち', 'wait'], reviewing: ['審査中', 'wait'], approved: ['✓ 公開', 'ok'], rejected: ['✗ 不合格', 'ng'] };
 const ERRORS = {
   'wm:auth': 'ログインしてください。',
@@ -31,6 +32,11 @@ const ERRORS = {
   'wm:pending': '審査待ちの投稿が 3 件あります。審査が終わってから投稿してください。',
   'wm:daily': '今日の投稿は 10 件までです。明日また投稿してください。',
   'wm:changes': '更新内容は 500 文字までにしてください。',
+  'wm:shots': 'スクリーンショットは 3 枚まで、1 枚 300KB までにしてください。',
+  'wm:rating': '★を 1〜5 で選んでください。',
+  'wm:comment': 'ひとことは 300 文字までにしてください。',
+  'wm:own': '自分の MOD にはレビューできません。',
+  'wm:nomod': 'この MOD は公開されていません。',
 };
 // "1.2.0" のような版を比べる（a が大きければ正）
 const cmpVersion = (a, b) => {
@@ -58,7 +64,7 @@ const el = (tag, attrs = {}, ...children) => {
 };
 
 // ================= タブ =================
-const TABS = ['find', 'submit', 'mine', 'howto'];
+const TABS = ['find', 'packs', 'submit', 'mine', 'howto'];
 function showTab(tab) {
   if (!TABS.includes(tab)) tab = 'find';
   for (const t of TABS) $(`tab-${t}`).classList.toggle('hidden', t !== tab);
@@ -73,13 +79,16 @@ window.addEventListener('hashchange', () => showTab(location.hash.slice(1)));
 
 // ================= 探す =================
 let mods = [];
-const view = { q: '', sort: 'new', ver: '', noNet: false, noWrite: false, feats: new Set(), author: '', limit: PAGE };
+const view = { q: '', sort: 'popular', ver: '', noNet: false, noWrite: false, feats: new Set(), author: '', limit: PAGE };
+let stats = {};   // MOD の ID → { downloads, rating_avg, rating_count }
+let packs = [];
+const SORT_KEYS = ['popular', 'rating', 'new', 'name', 'small'];
 
 // 絞り込みの条件を URL に残す（共有・再読み込みで同じ結果）
 function saveView() {
   const p = new URLSearchParams();
   if (view.q) p.set('q', view.q);
-  if (view.sort !== 'new') p.set('sort', view.sort);
+  if (view.sort !== 'popular') p.set('sort', view.sort);
   if (view.ver) p.set('ver', view.ver);
   if (view.noNet) p.set('nonet', '1');
   if (view.noWrite) p.set('nowrite', '1');
@@ -91,8 +100,8 @@ function saveView() {
 function loadView() {
   const p = new URLSearchParams(location.search);
   view.q = p.get('q') || '';
-  view.sort = ['new', 'name', 'small'].includes(p.get('sort')) ? p.get('sort') : 'new';
-  view.ver = p.get('ver') === '1' ? '1' : '';
+  view.sort = SORT_KEYS.includes(p.get('sort')) ? p.get('sort') : 'popular';
+  view.ver = ['1', '2'].includes(p.get('ver')) ? p.get('ver') : '';
   view.noNet = p.get('nonet') === '1';
   view.noWrite = p.get('nowrite') === '1';
   view.feats = new Set((p.get('can') || '').split(',').filter(f => FEATURES.some(([k]) => k === f)));
@@ -116,6 +125,26 @@ async function loadMods() {
   $('badge-find').textContent = mods.length;
   renderOwned();
   render();
+  // ダウンロード数・★とまとめパックは、読めなくても一覧は出す
+  sb.rpc('wm_mod_stats').then(({ data }) => {
+    stats = Object.fromEntries((data || []).map(r => [r.mod_id, r]));
+    render();
+  });
+  fetch('mods/packs.json', { cache: 'no-cache' }).then(r => r.ok ? r.json() : { packs: [] })
+    .then(d => { packs = d.packs || []; renderPacks(); }).catch(() => renderPacks());
+}
+
+const st = m => stats[m.id] || {};
+const starText = m => st(m).rating_count ? `★ ${Number(st(m).rating_avg).toFixed(1)}（${st(m).rating_count} 件）` : '★ まだ評価なし';
+
+// ダウンロード数を数える（このブラウザで同じ MOD は 1 回だけ。だれがダウンロードしたかは送らない）
+function countDownload(id) {
+  let done = [];
+  try { done = JSON.parse(localStorage.getItem('wm-dl') || '[]'); } catch (e) { /* 保存できない環境 */ }
+  if (done.includes(id)) return;
+  sb.rpc('wm_mod_count_download', { p_mod_id: id }).then(() => {
+    try { localStorage.setItem('wm-dl', JSON.stringify([...done, id].slice(-500))); } catch (e) { /* 無視 */ }
+  });
 }
 
 const perms = m => m.versions[0].permissions || [];
@@ -137,9 +166,13 @@ function baseFilter(m) {
 function render() {
   const base = mods.filter(baseFilter);
   let list = base.filter(m => [...view.feats].every(f => perms(m).includes(f)));
-  if (view.sort === 'name') list.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+  const byName = (a, b) => a.name.localeCompare(b.name, 'ja');
+  if (view.sort === 'name') list.sort(byName);
   else if (view.sort === 'small') list.sort((a, b) => a.versions[0].size - b.versions[0].size);
-  else list.sort((a, b) => String(b.updated).localeCompare(String(a.updated)) || a.name.localeCompare(b.name, 'ja'));
+  else if (view.sort === 'popular') list.sort((a, b) => (st(b).downloads || 0) - (st(a).downloads || 0) || byName(a, b));
+  else if (view.sort === 'rating') list.sort((a, b) => (Number(st(b).rating_avg) || 0) - (Number(st(a).rating_avg) || 0)
+    || (st(b).rating_count || 0) - (st(a).rating_count || 0) || byName(a, b));
+  else list.sort((a, b) => String(b.updated).localeCompare(String(a.updated)) || byName(a, b));
 
   // できることボタン（その条件を足したときの件数つき）
   const chips = [];
@@ -190,16 +223,29 @@ function card(m) {
   const older = m.versions.slice(1);
   const author = el('button', { class: 'linkbtn', type: 'button', title: 'この作者の MOD だけを出す', text: m.author });
   author.onclick = () => { view.author = m.author; update(); scrollTo({ top: 0, behavior: 'smooth' }); };
+  const reviews = el('button', { class: 'linkbtn', type: 'button', text: 'レビューを見る・書く' });
+  reviews.onclick = () => openReviews(m);
+  const shots = v.screenshots || [];
+  const shot = shots.length ? el('img', { class: 'shot', src: shots[0], alt: `${m.name} のスクリーンショット`, loading: 'lazy' }) : null;
+  if (shot) shot.onclick = () => openShots(m, shots);
+  const dl = el('a', { class: 'btn primary', href: v.file, download: v.file.split('/').pop(), text: `ダウンロード（${fmtSize(v.size)}）` });
+  dl.onclick = () => countDownload(m.id);
+  const reqs = (v.requires || []).map(id => (mods.find(x => x.id === id) || { name: id }).name);
   return el('div', { class: 'card mod' },
+    shot,
     el('h3', {}, highlight(m.name)),
     el('div', { class: 'by' }, '作者: ', author, ` ・ v${m.version} ・ ${fmtDate(m.updated)}`),
+    el('div', { class: 'stats' }, el('span', { text: starText(m) }), el('span', { text: `⬇ ${st(m).downloads || 0}` }), reviews),
     el('p', { class: 'desc' }, highlight(m.description)),
+    reqs.length ? el('p', { class: 'reqs', text: `必要な MOD: ${reqs.join('、')}（MOD ストアならいっしょに入ります）` }) : null,
     v.changes ? el('p', { class: 'changes', text: `v${v.version} の更新内容: ${v.changes}` }) : null,
     el('div', { class: 'perms' }, el('span', { class: 'tag ok', text: '✓ 自動審査済み' }),
-      (v.api || 1) > 1 ? el('span', { class: 'tag wait', text: `WorkMonitor ${API_APP[v.api] || API_APP[2]} 以降が必要` }) : null,
+      (v.api || 1) > 1 ? el('span', { class: 'tag wait', text: `WorkMonitor ${API_APP[v.api] || API_APP[3]} 以降が必要` }) : null,
+      ...(m.tags || []).map(t => el('span', { class: 'tag', text: `#${t}` })),
       ...(tags.length ? tags : [el('span', { class: 'tag', text: '通信・ファイル操作なし' })])),
     el('div', { class: 'foot' },
-      el('a', { class: 'btn primary', href: v.file, download: v.file.split('/').pop(), text: `ダウンロード（${fmtSize(v.size)}）` }),
+      el('a', { class: 'btn app', href: `workmonitor://install/${m.id}`, title: 'WorkMonitor 1.9.0 以降の MOD ストアで開きます（入れる前に確認が出ます）', text: 'アプリで入れる' }),
+      dl,
       el('a', { class: 'small', href: v.file, target: '_blank', rel: 'noopener', text: '中身を見る' })),
     el('details', { class: 'older' }, el('summary', { text: older.length ? `詳しい情報・以前のバージョン（${older.length}）` : '詳しい情報' }),
       el('div', {}, `名前（ID）: ${m.id}`),
@@ -208,6 +254,130 @@ function card(m) {
         ` ・ ${fmtDate(o.published)} ・ ${fmtSize(o.size)}`), o.changes ? el('p', { class: 'changes', text: o.changes }) : null))),
   );
 }
+
+// ================= まとめパック =================
+function renderPacks() {
+  const box = $('packs');
+  const list = packs.map(p => ({ ...p, items: p.mods.map(id => mods.find(m => m.id === id)).filter(Boolean) })).filter(p => p.items.length);
+  $('badge-packs').classList.toggle('hidden', !list.length);
+  $('badge-packs').textContent = list.length;
+  if (!list.length) return box.replaceChildren(el('div', { class: 'card empty', text: 'まだまとめパックはありません。' }));
+  box.replaceChildren(el('div', { class: 'packs' }, ...list.map(p => {
+    const show = el('button', { class: 'btn', type: 'button', text: '「MOD を探す」で見る' });
+    show.onclick = () => {
+      view.q = ''; $('search').value = '';
+      showTab('find');
+      // パックの MOD だけを出す（名前で探す）
+      view.q = ''; update();
+      $('mods').replaceChildren(...p.items.map(card));
+      $('count').textContent = `まとめパック「${p.name}」の ${p.items.length} 件`;
+      $('reset').classList.remove('hidden');
+      $('more-wrap').classList.add('hidden');
+      scrollTo({ top: 0 });
+    };
+    return el('div', { class: 'card pack' },
+      el('h3', { text: `📦 ${p.name}` }),
+      el('p', { class: 'sub small', style: 'margin:0', text: p.description || '' }),
+      el('ul', {}, ...p.items.map(m => el('li', {}, el('b', { text: m.name }), ` — ${m.description.slice(0, 40)}${m.description.length > 40 ? '…' : ''}`))),
+      el('div', { class: 'foot' },
+        el('a', { class: 'btn primary', href: `workmonitor://pack/${p.id}`, title: 'WorkMonitor 1.9.0 以降の MOD ストアで開きます（入れる前に確認が出ます）', text: 'アプリでまとめて入れる' }),
+        show));
+  })));
+}
+
+// ================= レビュー =================
+let reviewMod = null;
+let reviewRating = 0;
+
+async function openReviews(m) {
+  reviewMod = m;
+  $('rv-title').textContent = `「${m.name}」のレビュー`;
+  $('rv-summary').textContent = `${starText(m)} ・ ⬇ ${st(m).downloads || 0}`;
+  $('review-dialog').classList.remove('hidden');
+  renderReviewForm();
+  loadReviews();
+}
+
+function closeReviews() { $('review-dialog').classList.add('hidden'); reviewMod = null; }
+$('rv-close').onclick = closeReviews;
+$('review-dialog').addEventListener('click', e => { if (e.target.id === 'review-dialog') closeReviews(); });
+
+async function loadReviews() {
+  const m = reviewMod;
+  $('rv-list').replaceChildren(el('p', { class: 'sub small', text: '読み込んでいます…' }));
+  const { data, error } = await sb.rpc('wm_mod_reviews_list', { p_mod_id: m.id, p_limit: 30 });
+  if (m !== reviewMod) return;
+  if (error) return $('rv-list').replaceChildren(el('p', { class: 'sub small', text: 'レビューを読み込めませんでした。' }));
+  const rows = data || [];
+  const mine = rows.find(r => r.mine);
+  if (mine) { reviewRating = mine.rating; renderReviewForm(mine); }
+  $('rv-list').replaceChildren(...(rows.length ? rows.map(r => el('div', { class: 'review' },
+    el('div', { class: 'r-head', text: `${'★'.repeat(r.rating)}${'☆'.repeat(5 - r.rating)}  ${fmtDate(r.updated_at)}${r.mine ? '（あなた）' : ''}` }),
+    r.comment ? el('p', { text: r.comment }) : null)) : [el('p', { class: 'sub small', text: 'まだレビューはありません。' })]));
+}
+
+const reviewConsented = () => !!session && ((session.user.user_metadata || {}).terms_version || '') >= '2026-12-09';
+
+function renderReviewForm(mine) {
+  const wrap = $('rv-form-wrap');
+  if (!session) {
+    return wrap.replaceChildren(el('p', { class: 'sub small' }, 'レビューを書くには、', el('a', { href: 'app.html', text: 'ログイン' }), 'してください。'));
+  }
+  if (!reviewConsented()) {
+    const go = el('a', { href: '#submit', text: '「投稿・更新」' });
+    go.onclick = () => closeReviews();
+    return wrap.replaceChildren(el('p', { class: 'sub small' }, 'レビューを書くには、新しい利用規約への同意が必要です。', go, 'で同意してください。'));
+  }
+  const stars = el('div', { class: 'stars', role: 'radiogroup', 'aria-label': '評価' });
+  const paint = () => [...stars.children].forEach((b, i) => b.classList.toggle('on', i < reviewRating));
+  for (let i = 1; i <= 5; i++) {
+    const b = el('button', { type: 'button', 'aria-label': `★${i}`, text: '★' });
+    b.onclick = () => { reviewRating = i; paint(); };
+    stars.append(b);
+  }
+  const text = el('textarea', { rows: '3', maxlength: '300', placeholder: 'ひとこと（任意・300 文字まで。公開されます）' });
+  text.value = mine ? mine.comment : '';
+  const msgEl = el('div', { class: 'msg' });
+  const send = el('button', { class: 'btn primary', type: 'button', text: mine ? 'レビューを直す' : 'レビューを送る' });
+  send.onclick = async () => {
+    if (!reviewRating) return (msgEl.textContent = ERRORS['wm:rating'], msgEl.className = 'msg error');
+    send.disabled = true;
+    let { error } = await sb.rpc('wm_mod_review_put', { p_mod_id: reviewMod.id, p_rating: reviewRating, p_comment: text.value.trim() });
+    if (error && String(error.message).includes('wm:terms')) {
+      await sb.auth.refreshSession();
+      ({ error } = await sb.rpc('wm_mod_review_put', { p_mod_id: reviewMod.id, p_rating: reviewRating, p_comment: text.value.trim() }));
+    }
+    send.disabled = false;
+    if (error) { msgEl.textContent = jaError(error); msgEl.className = 'msg error'; return; }
+    msgEl.textContent = 'ありがとうございます。レビューを送りました。'; msgEl.className = 'msg ok';
+    loadReviews();
+    sb.rpc('wm_mod_stats').then(({ data }) => { stats = Object.fromEntries((data || []).map(r => [r.mod_id, r])); render(); });
+  };
+  const del = mine ? el('button', { class: 'btn', type: 'button', text: 'レビューを消す' }) : null;
+  if (del) del.onclick = async () => {
+    if (!confirm('あなたのレビューを消しますか？')) return;
+    await sb.rpc('wm_mod_review_delete', { p_mod_id: reviewMod.id });
+    reviewRating = 0;
+    renderReviewForm();
+    loadReviews();
+  };
+  wrap.replaceChildren(el('b', { text: mine ? 'あなたのレビュー' : 'レビューを書く' }), el('div', {}, stars), text,
+    el('div', { style: 'display:flex;gap:8px;margin-top:8px' }, send, del), msgEl,
+    el('p', { class: 'sub small', text: 'レビューは公開されます（メールアドレスなどは出ません）。自分の MOD にはレビューできません。' }));
+  paint();
+}
+
+// ================= スクリーンショットを大きく =================
+function openShots(m, shots) {
+  $('shot-body').replaceChildren(el('h3', { style: 'margin:0 0 8px', text: m.name }),
+    ...shots.map(s => el('p', {}, el('img', { src: s, alt: `${m.name} のスクリーンショット` }))));
+  $('shot-dialog').classList.remove('hidden');
+}
+$('shot-close').onclick = () => $('shot-dialog').classList.add('hidden');
+$('shot-dialog').addEventListener('click', e => { if (e.target.id === 'shot-dialog') $('shot-dialog').classList.add('hidden'); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { $('shot-dialog').classList.add('hidden'); if (reviewMod) closeReviews(); }
+});
 
 let searchTimer = null;
 $('search').addEventListener('input', () => {
@@ -341,6 +511,23 @@ const toBase64 = file => new Promise((resolve, reject) => {
   r.readAsDataURL(file);
 });
 
+// スクリーンショット（3 枚まで、1 枚 300KB まで。審査で作り直してから公開する）
+function shotProblem() {
+  const files = [...$('sub-shots').files];
+  if (files.length > 3) return ERRORS['wm:shots'];
+  for (const f of files) {
+    if (!/^image\/(png|jpeg)$/.test(f.type)) return `「${f.name}」は PNG か JPEG の画像にしてください。`;
+    if (f.size > MAX_SHOT) return `「${f.name}」が大きすぎます（300KB まで）。`;
+  }
+  return null;
+}
+$('sub-shots').addEventListener('change', () => {
+  const files = [...$('sub-shots').files];
+  const p = shotProblem();
+  $('sub-shots-info').textContent = p || (files.length ? `${files.length} 枚（${files.map(f => fmtSize(f.size)).join('・')}）` : '');
+  $('sub-shots-info').style.color = p ? 'var(--down)' : '';
+});
+
 $('sub-form').onsubmit = async (e) => {
   e.preventDefault();
   const f = $('sub-file').files[0];
@@ -349,11 +536,15 @@ $('sub-form').onsubmit = async (e) => {
   if (f.size > MAX_SIZE || f.size === 0) return subMsg(ERRORS['wm:size'], 'error');
   await checkFile();
   if (fileProblem) return;
+  const sp = shotProblem();
+  if (sp) return subMsg(sp, 'error');
   if (!$('sub-agree').checked) return subMsg(ERRORS['wm:agree'], 'error');
   $('sub-btn').disabled = true;
   subMsg('送信しています…');
   try {
-    const args = { p_file_name: f.name, p_file_b64: await toBase64(f), p_agreed: true, p_changes: $('sub-changes').value.trim() };
+    const shots = await Promise.all([...$('sub-shots').files].map(toBase64));
+    const args = { p_file_name: f.name, p_file_b64: await toBase64(f), p_agreed: true, p_changes: $('sub-changes').value.trim(),
+                   p_shots: shots };
     let { error } = await sb.rpc('wm_mod_submit', args);
     if (error && String(error.message).includes('wm:terms')) {
       // 同意する前に作られたログインの鍵（JWT）には同意が入っていないので、作り直してもう一度送る
